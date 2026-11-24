@@ -113,6 +113,8 @@ internal fun SetupScanner(
 ) {
     val chg1h by repo.chg1h.collectAsStateWithLifecycle()
     var filter by remember { mutableStateOf(SetupFilter.SETUPS) }
+    // Long or short ideas: the same numbers, read for the other side.
+    var short by remember { mutableStateOf(repo.prefs.scannerShort) }
     var setups by remember { mutableStateOf<List<Setup>?>(null) }
     // Freeze the universe once volume ranks are in, so live re-ranking doesn't restart the scan.
     val crypto = markets.filter { AssetClasses.classOf(it, classes) == "Crypto" }
@@ -138,38 +140,56 @@ internal fun SetupScanner(
     }
 
     Card {
+        SlideSwitch(listOf("Long ideas", "Short ideas"), if (short) 1 else 0, listOf(C.up, C.down), Modifier.fillMaxWidth().padding(bottom = 6.dp), height = 30.dp) {
+            short = it == 1; repo.prefs.scannerShort = short
+        }
         Text(
-            "Long the leaders, not the laggards: high beta to BTC and stronger than BTC. Coiled = calm price while volume and OI build, often before a move.",
+            if (short) "Short the laggards, not the leaders: high beta to BTC and weaker than BTC fall hardest when BTC dips. Coiled = calm price while volume and OI build, often before a move."
+            else "Long the leaders, not the laggards: high beta to BTC and stronger than BTC. Coiled = calm price while volume and OI build, often before a move.",
             color = C.muted, fontSize = 11.sp, lineHeight = 15.sp,
         )
         Row(Modifier.padding(vertical = 8.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            SetupFilter.entries.forEach { f -> Seg(f.label, filter == f, C.accent) { filter = f } }
+            SetupFilter.entries.forEach { f -> Seg(f.label, filter == f, if (short) C.down else C.accent) { filter = f } }
         }
         val list = setups
         if (list == null) {
             Text(if (universe.isEmpty()) "Waiting for market volumes…" else "Scanning ${universe.size} markets…", color = C.muted, fontSize = 12.sp)
             return@Card
         }
-        // Tags, in the order they matter for a long.
+        // Tags, in the order they matter for the chosen side.
         for (s in list) {
             s.tags.clear()
             val oi = extras[s.m.marketId]?.oi24h
             if (s.volRatio < 0.7 && s.volumeRatio > 1.2 && (oi ?: 0.0) > 2) s.tags += "Coiled" to Color(0xFF22D3EE)
-            if (s.beta >= 1.2 && s.rs24 > 0) s.tags += "Leader" to C.up
-            if (s.rs24 < -2) s.tags += "Weak vs BTC" to C.accent
-            if (s.volRatio > 2) s.tags += "Overheated" to C.down
+            if (s.beta >= 1.2 && s.rs24 > 0) s.tags += "Leader" to (if (short) C.accent else C.up)
+            if (s.beta >= 1.2 && s.rs24 < 0) s.tags += "Laggard" to (if (short) C.down else C.accent)
+            if (s.rs24 < -2) s.tags += "Weak vs BTC" to (if (short) C.down else C.accent)
+            if (s.rs24 > 2) s.tags += "Strong vs BTC" to (if (short) C.accent else C.up)
+            // Price stretched while OI piles in: crowded longs, fuel for a flush.
+            if (s.chg24 > 5 && (oi ?: 0.0) > 5) s.tags += "Crowded long" to (if (short) C.down else C.accent)
+            if (s.chg24 < -5 && (oi ?: 0.0) > 5) s.tags += "Crowded short" to (if (short) C.accent else C.up)
+            if (s.volRatio > 2) s.tags += "Overheated" to C.muted
             if (s.volRatio < 0.5 && s.volumeRatio < 0.8) s.tags += "Dead" to C.muted
         }
         fun has(s: Setup, t: String) = s.tags.any { it.first == t }
-        val shown = when (filter) {
-            SetupFilter.SETUPS -> list.filter { has(it, "Coiled") || has(it, "Leader") }.sortedByDescending { it.rs24 }
-            SetupFilter.BETA -> list.filter { it.beta >= 1.2 }.sortedByDescending { it.rs24 }
+        // Best first: strongest vs BTC for longs, weakest for shorts.
+        val edge: (Setup) -> Double = { if (short) -it.rs24 else it.rs24 }
+        val shown = if (!short) when (filter) {
+            SetupFilter.SETUPS -> list.filter { has(it, "Coiled") || has(it, "Leader") || has(it, "Crowded short") }.sortedByDescending(edge)
+            SetupFilter.BETA -> list.filter { it.beta >= 1.2 }.sortedByDescending(edge)
             SetupFilter.COILED -> list.filter { it.volRatio < 0.8 }.sortedBy { it.volRatio }
-            SetupFilter.AVOID -> list.filter { has(it, "Overheated") || has(it, "Dead") || has(it, "Weak vs BTC") }.sortedBy { it.rs24 }
-            SetupFilter.ALL -> list.sortedByDescending { it.rs24 }
+            SetupFilter.AVOID -> list.filter { has(it, "Overheated") || has(it, "Dead") || has(it, "Weak vs BTC") || has(it, "Crowded long") }.sortedBy(edge)
+            SetupFilter.ALL -> list.sortedByDescending(edge)
+        } else when (filter) {
+            SetupFilter.SETUPS -> list.filter { has(it, "Coiled") || has(it, "Laggard") || has(it, "Weak vs BTC") || has(it, "Crowded long") }.sortedByDescending(edge)
+            SetupFilter.BETA -> list.filter { it.beta >= 1.2 }.sortedByDescending(edge)
+            SetupFilter.COILED -> list.filter { it.volRatio < 0.8 }.sortedBy { it.volRatio }
+            // Don't short strength, squeezes in the making, or dead markets.
+            SetupFilter.AVOID -> list.filter { has(it, "Overheated") || has(it, "Dead") || has(it, "Strong vs BTC") || has(it, "Crowded short") }.sortedBy(edge)
+            SetupFilter.ALL -> list.sortedByDescending(edge)
         }
         if (shown.isEmpty()) Text("Nothing matches right now.", color = C.muted, fontSize = 12.sp, modifier = Modifier.padding(vertical = 6.dp))
-        shown.forEach { s -> SetupRow(s, chg1h[s.m.marketId], extras[s.m.marketId]?.oi24h) { onOpenMarket(s.m.marketId) } }
+        shown.forEach { s -> SetupRow(s, chg1h[s.m.marketId], extras[s.m.marketId]?.oi24h, short) { onOpenMarket(s.m.marketId) } }
         Text(
             "β: moves per 1% BTC move · vs BTC: 24h move beyond what β explains · Vol: last 12h vs its week (<0.7 calm, >2 wild) · Volume: last 12h vs average · OI: 24h change",
             color = C.muted, fontSize = 10.sp, lineHeight = 14.sp, modifier = Modifier.padding(top = 6.dp),
@@ -178,7 +198,7 @@ internal fun SetupScanner(
 }
 
 @Composable
-private fun SetupRow(s: Setup, chg1h: Double?, oi: Double?, onClick: () -> Unit) {
+private fun SetupRow(s: Setup, chg1h: Double?, oi: Double?, short: Boolean, onClick: () -> Unit) {
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable(onClick = onClick).padding(vertical = 6.dp, horizontal = 2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(s.m.symbol, color = C.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
@@ -193,11 +213,11 @@ private fun SetupRow(s: Setup, chg1h: Double?, oi: Double?, onClick: () -> Unit)
             Text("  24h ", color = C.muted, fontSize = 10.sp)
             Text(fmtPct(s.chg24), style = num.copy(fontSize = 12.sp, color = pnlColor(s.chg24)))
         }
-        // One line of numbers, each coloured by whether it helps a long.
+        // One line of numbers; β is highlighted when it helps the chosen side (high β moves most either way).
         val st = SpanStyle(color = C.muted)
         Text(buildAnnotatedString {
             fun part(label: String, value: String, col: Color) { withStyle(st) { append(label) }; withStyle(SpanStyle(color = col)) { append(value) }; withStyle(st) { append("   ") } }
-            part("β ", String.format(Locale.US, "%.2f", s.beta), if (s.beta >= 1.2) C.up else C.text)
+            part("β ", String.format(Locale.US, "%.2f", s.beta), if (s.beta >= 1.2) (if (short) C.down else C.up) else C.text)
             part("vs BTC ", fmtPct(s.rs24), pnlColor(s.rs24))
             part("Vol ", String.format(Locale.US, "%.1f×", s.volRatio), when { s.volRatio > 2 -> C.down; s.volRatio < 0.7 -> Color(0xFF22D3EE); else -> C.text })
             part("Volume ", String.format(Locale.US, "%.1f×", s.volumeRatio), if (s.volumeRatio > 1.2) C.up else if (s.volumeRatio < 0.8) C.muted else C.text)

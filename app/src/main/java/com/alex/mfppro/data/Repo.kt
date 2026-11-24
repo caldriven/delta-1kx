@@ -89,6 +89,7 @@ class Repo(ctx: Context) {
     val visible = _visible.asStateFlow()
 
     init {
+        Opens.configure(prefs.dayOpenZone, prefs.dayOpenHour)
         loadMarkets()
         _apiKey.value?.let { account.start(it) }
         trackPositionMarks()
@@ -175,9 +176,22 @@ class Repo(ctx: Context) {
         return report(label, trade.placeScaled(key, body))
     }
 
-    suspend fun placeOrder(label: String, body: JsonObject): TradeResult {
+    /**
+     * Place an order. With [fallbackLeverage], a rejection about leverage (the venue
+     * won't change it on an open position) is retried once at that leverage.
+     */
+    suspend fun placeOrder(label: String, body: JsonObject, fallbackLeverage: Double? = null): TradeResult {
         val key = requireKey() ?: return TradeResult.Rejected("no_key", "No API key")
-        return report(label, trade.placeOrder(key, body))
+        var r = trade.placeOrder(key, body)
+        if (r is TradeResult.Rejected && fallbackLeverage != null &&
+            (r.code.contains("leverage", true) || r.message.contains("leverage", true))) {
+            Log.w(TAG, "leverage rejected (${r.code}), retrying at ${fallbackLeverage}x")
+            r = trade.placeOrder(key, JsonObject(body + mapOf(
+                "leverage" to JsonPrimitive(fallbackLeverage.toInt()),
+                "client_order_id" to JsonPrimitive("mfppro-" + java.util.UUID.randomUUID().toString().take(13)),
+            )))
+        }
+        return report(label, r)
     }
 
     /**
@@ -253,7 +267,7 @@ class Repo(ctx: Context) {
      */
     suspend fun setTpSl(
         p: Position, tp: Double?, sl: Double?, label: String = "TP/SL ${p.symbol}",
-        tpExec: String? = null, slExec: String? = null,
+        tpExec: String? = null, slExec: String? = null, retried: Boolean = false,
     ): TradeResult {
         val key = requireKey() ?: return TradeResult.Rejected("no_key", "No API key")
         val current = exitsOf(p)
@@ -271,8 +285,11 @@ class Repo(ctx: Context) {
             if (price == null) {
                 existing.forEach { ops += buildJsonObject { put("kind", "cancel"); put("order_id", it.id) } }
             } else if (keep != null) {
-                ops += buildJsonObject { put("kind", "modify"); put("order_id", keep.id); put("price", price); put("size", p.size) }
-                existing.filter { it !== keep }.forEach { ops += buildJsonObject { put("kind", "cancel"); put("order_id", it.id) } }
+                // One exit follows the whole position. With several (partial TPs) only this one moves,
+                // keeping its own size, and the others stay where they are.
+                val size = if (existing.size == 1) p.size else keep.size
+                if (keep.exitPrice != price || keep.size != size)
+                    ops += buildJsonObject { put("kind", "modify"); put("order_id", keep.id); put("price", price); put("size", size) }
             } else {
                 existing.forEach { ops += buildJsonObject { put("kind", "cancel"); put("order_id", it.id) } }
                 placed[group] = ops.size
@@ -290,7 +307,65 @@ class Repo(ctx: Context) {
         // Older limit exits may be known to MFP by their trigger rather than their limit: try that once.
         if (r is TradeResult.Rejected && r.code == "stale_snapshot" && current.any { it.triggerPrice != null && it.limitPrice != null })
             r = trade.replaceExits(key, p, current, ops, armPrice = true)
+        // Still stale: the app's copy of the exits is out of date (a missed modify/replace event).
+        // Load them fresh and build the batch again from what MFP actually has.
+        if (r is TradeResult.Rejected && r.code == "stale_snapshot" && !retried && freshExits(key, p) != null)
+            return setTpSl(p.fresh(), tp, sl, label, tpExec, slExec, retried = true)
         return report(label, r)
+    }
+
+    /** The position as the stream has it now (size may have changed since [this] was captured). */
+    private fun Position.fresh() = account.accounts.value[accountId]?.positions?.get(id) ?: this
+
+    /** Pull working orders from REST into the stream state; returns the position's exits, or null on failure. */
+    private suspend fun freshExits(key: String, p: Position): List<Order>? {
+        val at = System.currentTimeMillis()
+        val list = runCatching { rest.openOrders(key, p.accountId) }.getOrNull() ?: return null
+        account.reconcileOrders(p.accountId, list, at).join()
+        return exitsOf(p)
+    }
+
+    /** Move one TP/SL order to [price], leaving every other exit (and its size) as it is. */
+    suspend fun moveExit(p: Position, o: Order, price: Double): TradeResult {
+        val key = requireKey() ?: return TradeResult.Rejected("no_key", "No API key")
+        val label = "${if (o.exitGroup == "tp") "TP" else "SL"} ${p.symbol}"
+        val px = market(p.marketId)?.let { com.alex.mfppro.ui.snapTick(price, it) } ?: price
+        fun op(id: String, size: Double) = buildJsonObject { put("kind", "modify"); put("order_id", id); put("price", px); put("size", size) }
+        val current = exitsOf(p)
+        var r = trade.replaceExits(key, p, current, listOf(op(o.id, o.size)))
+        if (r is TradeResult.Rejected && r.code == "stale_snapshot" && current.any { it.triggerPrice != null && it.limitPrice != null })
+            r = trade.replaceExits(key, p, current, listOf(op(o.id, o.size)), armPrice = true)
+        if (r is TradeResult.Rejected && r.code == "stale_snapshot") {
+            // Reload from MFP; the order may have been replaced under a new id at the same price.
+            val fresh = freshExits(key, p)
+            val again = fresh?.firstOrNull { it.id == o.id } ?: fresh?.firstOrNull { it.exitGroup == o.exitGroup && it.exitPrice == o.exitPrice }
+            if (fresh != null && again != null) r = trade.replaceExits(key, p.fresh(), fresh, listOf(op(again.id, again.size)))
+        }
+        return report(label, r)
+    }
+
+    /** Reduce-only limit orders working against [p] (limit take-profits placed as plain limits). */
+    fun reduceLimitsOf(p: Position): List<Order> =
+        account.accounts.value[p.accountId]?.orders?.values.orEmpty().filter {
+            it.exitGroup == null && it.reduceOnly && it.limitPrice != null && it.triggerPrice == null &&
+                (it.marketId == p.marketId || it.symbol == p.symbol) && (it.side == "sell") == p.isLong
+        }
+
+    /** Move a reduce-only limit: cancel it, then place the same size at [price]. */
+    suspend fun moveLimit(p: Position, o: Order, price: Double): TradeResult {
+        val key = requireKey() ?: return TradeResult.Rejected("no_key", "No API key")
+        val c = trade.cancelOrder(key, o.id)
+        if (c is TradeResult.Rejected && c.code != "not_found" && c.code != "order_not_found") return report("Move limit ${p.symbol}", c)
+        val size = minOf(o.size, p.size)
+        return placeOrder("Limit ${p.symbol} → ${"%.6g".format(java.util.Locale.US, price)}", buildJsonObject {
+            put("client_order_id", "mfppro-" + java.util.UUID.randomUUID().toString().take(13))
+            put("account_id", p.accountId); put("market_id", p.marketId)
+            put("side", o.side); put("size", roundSize(size, market(p.marketId)))
+            put("leverage", o.leverage ?: p.leverage); put("margin_mode", p.marginMode)
+            put("reduce_only", true)
+            put("type", "limit"); put("limit_price", price)
+            put("marketable_limit_acknowledged", true)
+        })
     }
 
     /** Move the stop loss to the entry price, keeping any take profit. */
@@ -318,6 +393,9 @@ class Repo(ctx: Context) {
         delay(1_500)
         val key = _apiKey.value ?: return@launch
         for (id in account.accounts.value.keys) refreshAccount(key, id)
+        // Exits and limits often settle a moment later on the venue; check the orders once more.
+        delay(3_000)
+        for ((id, s) in account.accounts.value) if (s.account.status == "active") refreshOrders(key, id)
     }
 
     fun setApiKey(key: String?) {
@@ -337,10 +415,18 @@ class Repo(ctx: Context) {
         _selected.value = ids
     }
 
+    @Volatile private var foreground = true
+    @Volatile private var backgroundAt = 0L
+
     private fun onForeground() {
+        foreground = true
         pauseJob?.cancel()
-        account.resume()
-        market.resume()
+        // After more than a few seconds away (or a frozen process) the sockets are dead or backed up
+        // with stale frames: open fresh ones rather than trusting a probe.
+        val away = backgroundAt > 0 && System.currentTimeMillis() - backgroundAt > 5_000
+        backgroundAt = 0
+        account.resume(fresh = away)
+        market.resume(fresh = away)
         startRiskRefresh()
         if (_markets.value.isEmpty()) loadMarkets()
     }
@@ -350,12 +436,15 @@ class Repo(ctx: Context) {
     fun setBackgroundMonitoring(on: Boolean) { monitoring = on; if (on) onForeground() }
 
     private fun onBackground() {
+        foreground = false
+        backgroundAt = System.currentTimeMillis()
         if (monitoring) return
         riskJob?.cancel()
         pauseJob = scope.launch {
             delay(BACKGROUND_GRACE_MS)
-            account.pause()
-            market.pause()
+            // Checked again on each stream's thread: a thawed process can run this after onForeground.
+            account.pause { !foreground }
+            market.pause { !foreground }
         }
     }
 
@@ -476,7 +565,17 @@ class Repo(ctx: Context) {
                 Competitions.ids = if (pol.competition != null) Competitions.ids + id else Competitions.ids - id
             }
         }
-        if (acc.status == "active") runCatching { rest.positions(key, id) }.onSuccess { account.reconcilePositions(id, it) }
+        if (acc.status == "active") {
+            runCatching { rest.positions(key, id) }.onSuccess { account.reconcilePositions(id, it) }
+            refreshOrders(key, id)
+        }
+    }
+
+    private suspend fun refreshOrders(key: String, id: String) {
+        val at = System.currentTimeMillis()
+        runCatching { rest.openOrders(key, id) }
+            .onSuccess { account.reconcileOrders(id, it, at) }
+            .onFailure { Log.w(TAG, "orders $id: ${it.message}") }
     }
 
     // ---- market overview ----------------------------------------------
@@ -489,6 +588,14 @@ class Repo(ctx: Context) {
     private var extrasJob: Job? = null
 
     /** Asset classes (cached), then 7-day change and 24h OI change for every market, every 15 min at most. */
+    /** New daily open time: apply it and reload the opens behind every "today" change. */
+    fun setDayOpen(zoneId: String, hour: Int) {
+        prefs.dayOpenZone = zoneId; prefs.dayOpenHour = hour
+        Opens.configure(zoneId, hour)
+        extrasJob?.cancel(); extrasLoadedAt = 0
+        loadOverviewExtras()
+    }
+
     fun loadOverviewExtras() {
         if (extrasJob?.isActive == true || System.currentTimeMillis() - extrasLoadedAt < 15 * 60_000 &&
             extrasLoadedAt >= Opens.dayStart()) return
@@ -504,11 +611,13 @@ class Repo(ctx: Context) {
                     try {
                         val oi = runCatching { oiHistory.change24h(m.provider, m.coin) }.getOrNull()
                         val days = market.candleHistory(m.provider, m.coin, "1d", 8)
+                        // Custom open time: today's open from hourly candles (UTC days don't line up).
+                        val hours = if (Opens.custom) runCatching { market.candleHistory(m.provider, m.coin, "1h", 30) }.getOrNull() else null
                         val week = if (days.size >= 2) {
                             val ref = if (days.size >= 8) days[days.size - 8].c else days.first().o
                             if (ref > 0) (days.last().c / ref - 1) * 100 else null
                         } else null
-                        _extras.update { it + (m.marketId to MarketExtra(week, oi, Opens.dayOpen(days))) }
+                        _extras.update { it + (m.marketId to MarketExtra(week, oi, Opens.dayOpen(days, hours))) }
                     } finally { gate.release() }
                 }
             }

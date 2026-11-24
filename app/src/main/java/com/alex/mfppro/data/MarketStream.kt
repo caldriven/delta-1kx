@@ -85,6 +85,13 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
     private val candlesBuf = HashMap<String, TreeMap<Long, Candle>>()
     private val oiBuf = HashMap<String, ArrayList<OiPoint>>()
     private val dirty = HashSet<String>()
+    private val dirtyCandles = HashSet<String>()
+    // Data-flow watchdog state (see checkStale).
+    private var staleCheckAt = 0L
+    private var lastAnyEventAt = 0L
+    private val feedEventAt = HashMap<String, Long>()
+    private val subSentAt = HashMap<Sub, Long>()
+    private var connectedAt = 0L
 
     private val refs = HashMap<Sub, Int>()
     private val activeIds = HashMap<Sub, Int>()
@@ -119,6 +126,7 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
     private fun watchdog() {
         val socket = ws ?: return
         val now = System.currentTimeMillis()
+        if (_live.value && now - staleCheckAt >= 1_000) { staleCheckAt = now; if (checkStale(now)) return }
         val probeFailed = probeAt > 0 && lastFrameAt < probeAt && now - probeAt > 2_500
         if (probeFailed || now - lastFrameAt > 8_000) {
             Log.w(TAG, "socket silent, reconnecting")
@@ -131,6 +139,28 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         }
     }
 
+    /**
+     * Pongs prove the socket is up, not that data still flows. A price feed
+     * (ticks/books) that has gone quiet is re-subscribed; if every feed is quiet
+     * the socket is replaced. Returns true when it reconnected.
+     */
+    private fun checkStale(now: Long): Boolean {
+        val price = activeIds.keys.filter { it.channel == "ticks" || it.channel == "books" }
+        if (price.isEmpty()) return false
+        val quiet = price.filter { now - maxOf(feedEventAt[it.feed] ?: 0, subSentAt[it] ?: now) > 20_000 }
+        if (quiet.size == price.size && now - maxOf(lastAnyEventAt, connectedAt) > 30_000) {
+            Log.w(TAG, "no market data for 30s, reconnecting")
+            _live.value = false
+            connect()
+            return true
+        }
+        for (sub in quiet) {
+            Log.w(TAG, "feed ${sub.feed} ${sub.channel} quiet, resubscribing")
+            activeIds.remove(sub)?.let { id -> idToSub.remove(id); ws?.send("""{"op":"unsub","id":$id}""") }
+            send(sub)
+        }
+        return false
+    }
     fun probe() = scope.launch(serial) {
         val socket = ws ?: return@launch
         probeAt = System.currentTimeMillis(); lastPingAt = probeAt
@@ -189,7 +219,9 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         }
     }
 
-    fun pause() = scope.launch(serial) {
+    /** [still] is checked on the stream thread: a pause that lost a race with resume does nothing. */
+    fun pause(still: () -> Boolean = { true }) = scope.launch(serial) {
+        if (!still()) return@launch
         paused = true
         reconnectJob?.cancel()
         gen++
@@ -197,9 +229,11 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         _live.value = false
     }
 
-    fun resume() = scope.launch(serial) {
+    /** Back in the foreground. [fresh] replaces the socket: after a while away its data is stale or backed up. */
+    fun resume(fresh: Boolean = false) = scope.launch(serial) {
         paused = false
-        if (ws == null && refs.isNotEmpty()) { attempt = 0; connect() } else if (ws != null) probe()
+        if (refs.isEmpty()) return@launch
+        if (ws == null || fresh) { attempt = 0; connect() } else probe()
     }
 
     private fun connect() {
@@ -215,6 +249,7 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
                 scope.launch(serial) {
                     if (myGen != gen) return@launch
                     attempt = 0
+                    connectedAt = System.currentTimeMillis()
                     _live.value = true
                     refs.keys.forEach { send(it) }
                 }
@@ -250,6 +285,7 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         val id = nextId++
         activeIds[sub] = id
         idToSub[id] = sub
+        subSentAt[sub] = System.currentTimeMillis()
         val payload = buildJsonObject {
             put("symbols", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(sub.coin)) })
             put("providers", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(sub.provider)) })
@@ -302,6 +338,9 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         val provider = e.str("provider") ?: return
         val coin = e.str("symbol") ?: return
         val key = feedKey(provider, coin)
+        val now = System.currentTimeMillis()
+        lastAnyEventAt = now
+        if (e.str("type") == "tick" || e.str("type") == "book") feedEventAt[key] = now
         when (e.str("type")) {
             "tick" -> if (e.str("kind") == "mark" && e.dbl("price")?.also { venueBuf[key] = it; dirty += "vmarks" } != null &&
                 realtime && System.currentTimeMillis() - (bookMidAt[key] ?: 0) < 3_000) {
@@ -364,6 +403,7 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         val map = candlesBuf.getOrPut(key) { TreeMap() }
         map[t] = Candle(t, c.dbl("open") ?: 0.0, c.dbl("high") ?: 0.0, c.dbl("low") ?: 0.0, c.dbl("close") ?: 0.0, c.dbl("volume") ?: 0.0)
         while (map.size > MAX_CANDLES) map.pollFirstEntry()
+        dirtyCandles += key
         dirty += "candles"
     }
 
@@ -379,7 +419,11 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         if ("stats" in dirty) _stats.value = HashMap(statsBuf)
         if ("books" in dirty) _books.value = HashMap(booksBuf)
         if ("trades" in dirty) _trades.value = tradesBuf.mapValues { it.value.toList() }
-        if ("candles" in dirty) _candles.value = candlesBuf.mapValues { it.value.values.toList() }
+        // Only rebuild the series that changed; copying every cached series 20×/s was the main source of lag.
+        if ("candles" in dirty) {
+            _candles.value = _candles.value + dirtyCandles.associateWith { k -> candlesBuf[k]?.values?.toList().orEmpty() }
+            dirtyCandles.clear()
+        }
         if ("oi" in dirty) _oi.value = oiBuf.mapValues { it.value.toList() }
         dirty.clear()
     }
