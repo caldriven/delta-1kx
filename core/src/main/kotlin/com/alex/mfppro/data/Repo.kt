@@ -30,7 +30,16 @@ private const val TAG = "Repo"
 fun roundSize(size: Double, m: Market?): Double =
     BigDecimal.valueOf(size).setScale(m?.sizeDecimals ?: 6, RoundingMode.DOWN).toDouble()
 private const val BACKGROUND_GRACE_MS = 20_000L
-private const val RISK_REFRESH_MS = 15_000L
+/** Risk snapshot (floors, margin) of an account holding positions or orders; [RISK_NEAR_MS] when close to a loss limit. */
+private const val RISK_REFRESH_MS = 60_000L
+private const val RISK_NEAR_MS = 15_000L
+/** An account with less than this share of its loss allowance left is polled at [RISK_NEAR_MS]. */
+private const val RISK_NEAR_ROOM = 0.25
+/** Risk snapshot of an active account with nothing open: its balance only moves through fills. */
+private const val RISK_IDLE_MS = 5 * 60_000L
+/** REST cross-check of positions and orders: a safety net under the account stream. */
+private const val CROSS_CHECK_MS = 5 * 60_000L
+private const val POST_TRADE_DEBOUNCE_MS = 2_000L
 private const val STALE_AFTER_MS = 60_000L
 
 class Repo(val prefs: Prefs) {
@@ -43,7 +52,7 @@ class Repo(val prefs: Prefs) {
     val rest = RestApi(http)
     val trade = TradeApi(http)
     val oiHistory = OiHistoryApi(http)
-    val account = AccountStream(http, scope)
+    val account = AccountStream(http, scope, prefs) { k, id, c -> rest.fills(k, id, c) }
     val market = MarketStream(http, scope)
 
     /** Public trade prints straight from the venues, for the cross-exchange tape. */
@@ -87,6 +96,7 @@ class Repo(val prefs: Prefs) {
         // The market feed needs the API key too (Bearer on the upgrade); say so once when MFP refuses it.
         market.setKey(_apiKey.value)
         scope.launch { market.blocked.collect { it?.let(::postMessage) } }
+        scope.launch { market.notices.collect(::postMessage) }
         scope.launch { account.notices.collect(::postMessage) }
         loadMarkets()
         _apiKey.value?.let { account.start(it) }
@@ -144,10 +154,15 @@ class Repo(val prefs: Prefs) {
     /** Smart market orders: several small IOC pieces that never pay past the candle. */
     val smart by lazy { SmartMarket(this) }
     fun smartMarket(label: String, rq: SmartRequest) = smart.start(label, rq)
-    internal fun smartEvent(what: String, ok: Boolean?, status: String, detail: String) {
+    internal fun smartEvent(what: String, ok: Boolean?, status: String, detail: String, accountId: String? = null) {
         _tradeEvents.tryEmit(TradeEvent(what, ok, status, detail))
-        if (ok != null) refreshRiskSoon()
+        if (ok != null) refreshRiskSoon(accountId)
     }
+
+    /** A fill as the account stream sent it (REST-shaped by [AccountStream]), or null if it doesn't read as one. */
+    fun fillOf(o: JsonObject): Fill? = runCatching { restJson.decodeFromJsonElement(Fill.serializer(), o) }.getOrNull()
+        ?.takeIf { it.id.isNotBlank() && it.fillPrice > 0 }
+        ?.let { f -> if (f.notional <= 0) f.copy(notional = f.size * f.fillPrice) else f }
 
     /** The saved max slippage, kept inside what MFP accepts on [accountId] (its trading policy names a floor and a ceiling). */
     fun slippageBps(accountId: String?): Double {
@@ -160,8 +175,11 @@ class Repo(val prefs: Prefs) {
 
     private fun requireKey(): String? = _apiKey.value.also { if (it == null) _messages.tryEmit("Add an API key first") }
 
-    /** Every trading result goes to the result banner: green tick, red cross, or amber while queued. */
-    private fun report(what: String, r: TradeResult): TradeResult {
+    /**
+     * Every trading result goes to the result banner: green tick, red cross, or amber while queued.
+     * [accountId]: the account traded; its risk snapshot is refreshed once things settle.
+     */
+    private fun report(what: String, r: TradeResult, accountId: String? = null): TradeResult {
         _tradeEvents.tryEmit(
             when (r) {
                 is TradeResult.Ok -> {
@@ -181,29 +199,27 @@ class Repo(val prefs: Prefs) {
                 is TradeResult.Rejected -> TradeEvent(what, false, "Rejected", when (r.code) {
                     "exposure_cap" -> "Market exposure cap reached: size down or close some first"
                     "venue_conflict" -> "You already hold this on another venue: close that first or switch venue"
-                    "network" -> "No answer from MFP. Check open orders before retrying. (${r.message})"
-                    "stale_snapshot" -> "The TP/SL changed on MFP since the app last saw it. Wait a moment and try again."
-                    "account_trader_lockout_active" -> "Trader lockout is on: MFP refuses new orders, edits and cancels until it ends. Existing TP/SL still work."
-                    "competition_finalization_pending" -> "Competition is closing: retry in a few minutes."
-                    "rate_limited" -> "Too many requests from this network: wait a minute and retry."
+                    "network" -> "No answer from MFP. Check open orders before retrying; a retry of the same order reuses its key, so it can't go in twice. (${r.message})"
+                    "stale_snapshot" -> "The TP/SL changed on MFP since the app last saw it. Wait a moment and try again." + (r.requestId?.let { " (req ${it.take(8)})" } ?: "")
+                    // TradeApi words these itself: lockout end time, hourly room and retry time, the rate-limit wait.
                     else -> r.message
                 } + if (r.code !in setOf("exposure_cap", "venue_conflict", "network")) "  [${r.code}]" else "")
             }
         )
-        // MFP: refresh the trading policy after a rejection, not on a timer alone.
-        if (r is TradeResult.Rejected) policyAt.clear()
-        refreshRiskSoon()
+        // MFP: refresh the trading policy after a rejection, not on a timer alone; only the rejected account's.
+        if (r is TradeResult.Rejected) { if (accountId != null) policyAt.remove(accountId) else policyAt.clear() }
+        refreshRiskSoon(accountId)
         return r
     }
 
     suspend fun placeScaled(label: String, body: JsonObject): TradeResult {
         val key = requireKey() ?: return TradeResult.Rejected("no_key", "No API key")
-        return report(label, trade.placeScaled(key, body))
+        return report(label, trade.placeScaled(key, body), body.str("account_id"))
     }
 
     suspend fun placeOrder(label: String, body: JsonObject): TradeResult {
         val key = requireKey() ?: return TradeResult.Rejected("no_key", "No API key")
-        return report(label, trade.placeOrder(key, body))
+        return report(label, trade.placeOrder(key, body), body.str("account_id"))
     }
 
     /**
@@ -225,17 +241,17 @@ class Repo(val prefs: Prefs) {
             }
         }
         val what = if (fraction < 1.0) "Close ${kotlin.math.round(fraction * 100).toInt()}% ${p.symbol}" else "Close ${p.symbol}"
-        var r = trade.closePosition(key, p.id, body)
+        var r = trade.closePosition(key, p.id, body, p.accountId)
         val exits = exitsOf(p)
         if (r is TradeResult.Rejected && r.code == "rule_violation" && exits.isNotEmpty()) {
             // A triggered TP/SL limit resting for the full size blocks the close. A full market close
             // drops the exits anyway, so cancel them and try once more; a partial close says why.
             r = if (fraction >= 1.0 && limitPrice == null) {
-                exits.forEach { trade.cancelOrder(key, it.id) }
-                trade.closePosition(key, p.id, body)
+                exits.forEach { trade.cancelOrder(key, it.id, p.accountId) }
+                trade.closePosition(key, p.id, body, p.accountId)
             } else r.copy(message = r.message + " · A triggered TP/SL may be holding the size: cancel it under Orders first")
         }
-        return report(what, r)
+        return report(what, r, p.accountId)
     }
 
     /**
@@ -352,18 +368,18 @@ class Repo(val prefs: Prefs) {
             // Load them fresh and build the batch again from what MFP actually has.
             if (r is TradeResult.Rejected && (r as TradeResult.Rejected).code == "stale_snapshot" && !retried && freshExits(key, p) != null)
                 return setTpSl(p.fresh(), tp, sl, label, tpExec, slExec, retried = true)
-            if (r is TradeResult.Rejected) return report(label, r)
+            if (r is TradeResult.Rejected) return report(label, r, p.accountId)
         }
         // Old resting TPs go before the new one is placed, so reduce-only size never overlaps.
         for (o in restingCancels) {
-            val c = trade.cancelOrder(key, o.id)
-            if (c is TradeResult.Rejected) return report(label, c)
+            val c = trade.cancelOrder(key, o.id, p.accountId)
+            if (c is TradeResult.Rejected) return report(label, c, p.accountId)
         }
         restingModify?.let { (o, px) ->
-            r = trade.modifyOrder(key, o.id, px, p.size.takeIf { it != o.size })
+            r = trade.modifyOrder(key, o.id, px, p.size.takeIf { it != o.size }, p.accountId)
             // Not modifiable (or gone): fall back to a fresh resting limit.
             if (r is TradeResult.Rejected && (r as TradeResult.Rejected).code != "network") {
-                val c = trade.cancelOrder(key, o.id)
+                val c = trade.cancelOrder(key, o.id, p.accountId)
                 if (c !is TradeResult.Rejected) restingPlace = px
             }
         }
@@ -377,7 +393,7 @@ class Repo(val prefs: Prefs) {
                 put("reduce_only", true)
             })
         }
-        return report(label, r)
+        return report(label, r, p.accountId)
     }
 
     /** The position as the stream has it now (size may have changed since [this] was captured). */
@@ -411,7 +427,7 @@ class Repo(val prefs: Prefs) {
             val again = fresh?.firstOrNull { it.id == o.id } ?: fresh?.firstOrNull { it.exitGroup == o.exitGroup && it.exitPrice == o.exitPrice }
             if (fresh != null && again != null) r = trade.replaceExits(key, p.fresh(), fresh, listOf(op(again.id, again.size)))
         }
-        return report(label, r)
+        return report(label, r, p.accountId)
     }
 
     /** Reduce-only limit orders working against [p] (limit take-profits placed as plain limits). */
@@ -430,14 +446,14 @@ class Repo(val prefs: Prefs) {
         val key = requireKey() ?: return TradeResult.Rejected("no_key", "No API key")
         val label = "Limit ${p.symbol} → ${"%.6g".format(java.util.Locale.US, price)}"
         val px = market(p.marketId)?.let { com.alex.mfppro.ui.snapTick(price, it) } ?: price
-        val m = trade.modifyOrder(key, o.id, px)
-        if (m !is TradeResult.Rejected) return report(label, m)
-        if (m.code == "network") return report(label, m)
-        val c = trade.cancelOrder(key, o.id)
+        val m = trade.modifyOrder(key, o.id, px, accountId = p.accountId)
+        if (m !is TradeResult.Rejected) return report(label, m, p.accountId)
+        if (m.code == "network" || m.code == "account_trader_lockout_active" || m.code == "rate_limited") return report(label, m, p.accountId)
+        val c = trade.cancelOrder(key, o.id, p.accountId)
         val gone = c is TradeResult.Rejected && (c.code == "not_found" || c.code == "order_not_found")
-        if (c is TradeResult.Rejected && !gone) return report(label, c)
+        if (c is TradeResult.Rejected && !gone) return report(label, c, p.accountId)
         // Gone already: it may just have filled. Size from the position as it is now, or stop if it's closed.
-        val now = if (gone) account.accounts.value[p.accountId]?.positions?.get(p.id) ?: return report(label, c) else p
+        val now = if (gone) account.accounts.value[p.accountId]?.positions?.get(p.id) ?: return report(label, c, p.accountId) else p
         val size = minOf(o.size, now.size)
         return placeOrder(label, buildJsonObject {
             put("client_order_id", "mfppro-" + java.util.UUID.randomUUID().toString().take(13))
@@ -475,35 +491,43 @@ class Repo(val prefs: Prefs) {
 
     suspend fun cancelOrder(o: Order): TradeResult {
         val key = requireKey() ?: return TradeResult.Rejected("no_key", "No API key")
-        return report("Cancel ${o.symbol}", trade.cancelOrder(key, o.id))
+        return report("Cancel ${o.symbol}", trade.cancelOrder(key, o.id, o.accountId.ifBlank { null }), o.accountId.ifBlank { null })
     }
 
     suspend fun closeAll(accountIds: Collection<String>) {
         val key = requireKey() ?: return
         for (id in accountIds) {
             val name = account.accounts.value[id]?.account?.name ?: id
-            report("Close all ($name)", trade.closeAll(key, id))
+            report("Close all ($name)", trade.closeAll(key, id), id)
         }
     }
 
     fun market(marketId: String) = _markets.value.firstOrNull { it.marketId == marketId }
 
-    private fun refreshRiskSoon() = scope.launch {
-        delay(1_500)
-        val key = _apiKey.value ?: return@launch
-        // Only accounts in play (holding something, or the one being traded): with dozens of accounts a
-        // refresh of every one after each order would be a burst of 100+ requests.
-        for (st in account.accounts.value.values) {
-            val busy = st.positions.isNotEmpty() || st.orders.isNotEmpty()
-            if (st.account.status == "active" && (busy || st.account.id == _tradeAccount.value))
-                refreshAccount(key, st.account.id, crossCheck = true)
-        }
-        // Exits and limits often settle a moment later on the venue; check the orders once more.
-        delay(3_000)
-        for (st in account.accounts.value.values) {
-            val busy = st.positions.isNotEmpty() || st.orders.isNotEmpty()
-            if (st.account.status == "active" && (busy || st.account.id == _tradeAccount.value))
-                refreshOrders(key, st.account.id)
+    /** Accounts traded since the last post-trade refresh ran. */
+    private val postTradeIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var postTradeJob: Job? = null
+
+    /**
+     * One refresh after trading settles: restarted by every result, it runs 2 s after the last one and
+     * fetches only the risk snapshot (floors, margin: not on the stream) of the accounts traded.
+     * Positions, orders and fills come from the account stream; the slow cross-check is in [startRiskRefresh].
+     */
+    @Synchronized private fun refreshRiskSoon(accountId: String? = null) {
+        postTradeIds += accountId ?: _tradeAccount.value ?: return
+        postTradeJob?.cancel()
+        postTradeJob = scope.launch {
+            delay(POST_TRADE_DEBOUNCE_MS)
+            val key = _apiKey.value ?: return@launch
+            // Each id leaves the set only once fetched: a newer result that restarts this mid-way keeps the rest.
+            for (id in postTradeIds.toList()) {
+                val st = account.accounts.value[id]
+                if (st == null || st.account.status == "active") {
+                    refreshAccount(key, id, crossCheck = false)
+                    riskAt[id] = System.currentTimeMillis()
+                }
+                postTradeIds.remove(id)
+            }
         }
     }
 
@@ -548,7 +572,8 @@ class Repo(val prefs: Prefs) {
         market.refresh()
         loadMarkets(force = true)
         // The 1h bars are not dropped: a refetch of every market is minutes of MFP's history allowance.
-        extrasLoadedAt = 0; chg4hAt = 0
+        // 1h and 4h changes now come from one per-market 1h fetch: a refresh lets every market load again.
+        extrasLoadedAt = 0; chg1hAtById.clear()
         policyAt.clear()
         startRiskRefresh()
         _refreshTick.update { it + 1 }
@@ -616,56 +641,59 @@ class Repo(val prefs: Prefs) {
         runCatching { rest.allVenues() }.onSuccess { list -> _venues.value = list.filter { it.tradingEnabled } }
     }
 
-    /** 4-hour change per market, from hourly candles; loaded on demand, refreshed every 5 min at most. */
+    /** 4-hour change per market, from the same hourly candles as [chg1h] (see [load1h]). */
     private val _chg4h = MutableStateFlow<Map<String, Double>>(emptyMap())
     val chg4h = _chg4h.asStateFlow()
-    private var chg4hAt = 0L
-    private var chg4hJob: Job? = null
-    fun load4h() {
-        if (!_visible.value || chg4hJob?.isActive == true || System.currentTimeMillis() - chg4hAt < 5 * 60_000) return
-        chg4hJob = scope.launch {
-            chg4hAt = System.currentTimeMillis()
-            for (m in _markets.value) launch {
-                val c = runCatching { market.candleHistory(m.provider, m.coin, "1h", 30) }.getOrNull().orEmpty()
-                if (c.size >= 4) {
-                    val open = c[c.size - 4].o
-                    if (open > 0) _chg4h.update { it + (m.marketId to (c.last().c / open - 1) * 100) }
-                }
-            }
-        }
-    }
+    /** Same load as [load1h]: one hourly fetch per market serves both the 1h and the 4h change. */
+    fun load4h() = load1h()
 
     /**
-     * Rolling 1-hour change per market: the live price against the 5-minute candle that opened an
-     * hour ago. The candles are fetched once every 15 minutes per market (MFP allows 30 history
-     * requests a minute, and the list holds over a hundred markets); between fetches the change
-     * is worked out again from the bars already here and the live price, at no cost.
+     * Rolling 1-hour and 4-hour change per market, both from one fetch of 30 hourly candles (the
+     * same request the custom daily open reads, so it is often cached already). The candles are
+     * fetched once every 15 minutes per market (MFP allows 30 history requests a minute per key,
+     * across devices, and the list holds over a hundred markets); between fetches the changes are
+     * worked out again from the bars in hand and the live price, at no cost.
      */
     private val _chg1h = MutableStateFlow<Map<String, Double>>(emptyMap())
     val chg1h = _chg1h.asStateFlow()
     // Per market, so the scanner's short list doesn't hold back the full market list.
     private val chg1hAtById = java.util.concurrent.ConcurrentHashMap<String, Long>()
-    private val bars5m = java.util.concurrent.ConcurrentHashMap<String, List<Candle>>()
+    private val bars1h = java.util.concurrent.ConcurrentHashMap<String, List<Candle>>()
 
+    private fun livePrice(m: Market, bars: List<Candle>, now: Long): Double? =
+        market.stats.value[m.feedKey]?.markPx ?: market.marks.value[m.feedKey]
+            ?: bars.last().takeIf { now - it.openTime < 3_600_000L + 6 * 60_000 }?.c
+
+    /** The live price against the price an hour ago, read inside the hourly bar it falls in (open to close, pro rata). */
     private fun hourChange(m: Market, bars: List<Candle>): Double? {
         val now = ServerClock.now()
-        // The bar that opened 55-60 minutes ago; gone from the list once the bars are that old.
-        val target = now - Math.floorMod(now, 300_000L) - 55 * 60_000L
-        val open = bars.firstOrNull { it.openTime == target }?.o?.takeIf { it > 0 } ?: return null
-        val last = market.stats.value[m.feedKey]?.markPx ?: market.marks.value[m.feedKey]
-            ?: bars.last().takeIf { now - it.openTime < 6 * 60_000 }?.c ?: return null
+        val t = now - 3_600_000L
+        val bar = bars.lastOrNull { it.openTime <= t && t < it.openTime + 3_600_000L } ?: return null
+        val frac = (t - bar.openTime) / 3_600_000.0
+        val ref = (bar.o + (bar.c - bar.o) * frac).takeIf { it > 0 } ?: return null
+        val last = livePrice(m, bars, now) ?: return null
+        return (last / ref - 1) * 100
+    }
+
+    /** The live price against the open of the hourly bar three before the running one (about 4 hours). */
+    private fun fourHourChange(m: Market, bars: List<Candle>): Double? {
+        if (bars.size < 4) return null
+        val now = ServerClock.now()
+        // Bars too old to have a running bar among them say nothing about the last 4 hours.
+        if (now - bars.last().openTime > 2 * 3_600_000L) return null
+        val open = bars[bars.size - 4].o.takeIf { it > 0 } ?: return null
+        val last = livePrice(m, bars, now) ?: bars.last().c
         return (last / open - 1) * 100
     }
 
     fun load1h(only: List<Market> = _markets.value) {
-        if (!_visible.value) return // screens keep their timers in the background; the history allowance is for what's on screen
+        // Screens keep their timers in the background; the history allowance is for what's on screen.
+        if (!_visible.value || market.isPaused) return
         val now = System.currentTimeMillis()
         // Fresh numbers from the bars in hand; a market whose bars have aged out shows nothing rather than an old figure.
-        _chg1h.update { cur ->
-            val out = HashMap(cur)
-            for (m in only) { val b = bars5m[m.marketId] ?: continue; val v = hourChange(m, b); if (v != null) out[m.marketId] = v else out.remove(m.marketId) }
-            out
-        }
+        fun setOrDrop(out: MutableMap<String, Double>, id: String, v: Double?) { if (v != null) out[id] = v else out.remove(id) }
+        _chg1h.update { cur -> HashMap(cur).also { out -> for (m in only) { val b = bars1h[m.marketId] ?: continue; setOrDrop(out, m.marketId, hourChange(m, b)) } } }
+        _chg4h.update { cur -> HashMap(cur).also { out -> for (m in only) { val b = bars1h[m.marketId] ?: continue; setOrDrop(out, m.marketId, fourHourChange(m, b)) } } }
         val vol = market.stats.value
         val due = only.filter { now - (chg1hAtById[it.marketId] ?: 0L) >= 15 * 60_000 }.sortedByDescending { vol[it.feedKey]?.dayNtlVlm ?: 0.0 }
         if (due.isEmpty()) return
@@ -673,12 +701,19 @@ class Repo(val prefs: Prefs) {
         scope.launch {
             // The day opens behind the default sort go first; both draw on the same 30 requests a minute.
             extrasJob?.join()
+            // A few at a time, checking before each: hidden or paused halfway, the rest wait for the next pass.
+            val gate = kotlinx.coroutines.sync.Semaphore(3)
             for (m in due) launch {
-                val c = runCatching { market.candleHistory(m.provider, m.coin, "5m", 13) }.getOrNull().orEmpty()
-                if (c.size >= 12) {
-                    bars5m[m.marketId] = c
-                    hourChange(m, c)?.let { v -> _chg1h.update { it + (m.marketId to v) } }
-                } else chg1hAtById.remove(m.marketId) // nothing came back: ask again on the next pass
+                gate.acquire()
+                try {
+                    if (!_visible.value || market.isPaused) { chg1hAtById.remove(m.marketId); return@launch }
+                    val c = runCatching { market.candleHistory(m.provider, m.coin, "1h", 30) }.getOrNull().orEmpty()
+                    if (c.size >= 5) {
+                        bars1h[m.marketId] = c
+                        hourChange(m, c)?.let { v -> _chg1h.update { it + (m.marketId to v) } }
+                        fourHourChange(m, c)?.let { v -> _chg4h.update { it + (m.marketId to v) } }
+                    } else chg1hAtById.remove(m.marketId) // nothing came back: next pass (an empty answer is cached in the stream, at no cost)
+                } finally { gate.release() }
             }
         }
     }
@@ -694,40 +729,80 @@ class Repo(val prefs: Prefs) {
         }
     }
 
-    /** The stream carries realized balance only; floors and rule room come from REST. */
+    /**
+     * When each account's risk snapshot and position/order cross-check were last fetched. Kept here, not in
+     * the refresh job, so a restart (every foreground, key change, pull to refresh) carries on from where it
+     * was instead of sweeping every account again.
+     */
+    private val riskAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val crossAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    @Volatile private var accountsListAt = 0L
+
+    /**
+     * After the account stream comes back from a drop, the busy accounts get one cross-check (~10 s later,
+     * once the snapshot has settled): events may have gone missing while it was down.
+     */
+    private val reconnectWatch = scope.launch {
+        var wasLive = false
+        var everLive = false
+        account.conn.collect { c ->
+            val live = c == Conn.Live
+            if (live && !wasLive && everLive) {
+                val soon = System.currentTimeMillis() - CROSS_CHECK_MS + 10_000
+                for (id in crossAt.keys) crossAt[id] = minOf(crossAt[id] ?: soon, soon)
+            }
+            if (live) everLive = true
+            wasLive = live
+        }
+    }
+
+    /**
+     * The stream carries realized balance only; floors and rule room come from REST. Each account is due on
+     * its own clock: every 60 s while it holds positions or orders (15 s once less than a quarter of its loss
+     * allowance is left, as the drawdown floor can trail equity), every 5 min with nothing open (its balance
+     * only moves through fills, which refresh it after the trade anyway), twice as long in the background.
+     * Breached or finished accounts: never. At most two accounts per 5 s round, so a fresh start spreads out.
+     * Positions and orders come from the account stream; REST checks them only every 5 min per busy account
+     * (and once after a stream reconnect), never in the background.
+     */
     private fun startRiskRefresh() {
         riskJob?.cancel()
         val key = _apiKey.value ?: return
         riskJob = scope.launch {
             var tries = 0
-            var pass = 0
             while (isActive) {
-                // With many accounts (one key can reach dozens), only the ones that can move right now are polled
-                // fast: those holding positions or orders, and the account being traded. Their drawdown floor can
-                // trail equity. Other active accounts only change through fills, which the stream reports and
-                // which trigger a refresh anyway, so every 2 min is enough. Breached or finished accounts: never,
-                // they can't trade and the app doesn't show them.
                 val known = account.accounts.value.values
-                // Give the stream a moment to list the accounts.
-                if (known.isEmpty() && tries++ < 10) { delay(1_000); continue }
-                val vis = _visible.value
-                val ids = if (known.isEmpty()) runCatching { rest.accounts(key).filter { it.status == "active" }.map { it.id } }.getOrDefault(emptyList())
-                    else known.filter { s ->
-                        val id = s.account.id
-                        when {
-                            s.account.status != "active" -> false
-                            s.positions.isNotEmpty() || s.orders.isNotEmpty() || id == _tradeAccount.value -> true
-                            else -> pass % 8 == 0
-                        }
-                    }.map { it.account.id }
-                // Position/order cross-check: once a minute, only where there is something to check, never in the background.
-                for (id in ids) {
-                    val st = account.accounts.value[id]
-                    val busy = st == null || st.positions.isNotEmpty() || st.orders.isNotEmpty()
-                    refreshAccount(key, id, crossCheck = vis && pass % 4 == 0 && busy)
+                if (known.isEmpty()) {
+                    // Give the stream a moment to list the accounts; failing that, one list call now and then.
+                    if (tries++ < 10) { delay(1_000); continue }
+                    val now = System.currentTimeMillis()
+                    if (now - accountsListAt > RISK_IDLE_MS) {
+                        accountsListAt = now
+                        runCatching { rest.accounts(key) }.onSuccess { list -> list.filter { it.status == "active" }.forEach { account.mergeRisk(it) } }
+                    }
+                    delay(5_000); continue
                 }
-                pass++
-                delay(if (vis) RISK_REFRESH_MS else 60_000L)
+                val vis = _visible.value
+                val now = System.currentTimeMillis()
+                val marks = market.marks.value
+                val due = known.mapNotNull { s ->
+                    val id = s.account.id
+                    if (s.account.status != "active") return@mapNotNull null
+                    // The first cross-check comes a full interval after the account is first seen: the snapshot is fresh.
+                    crossAt.putIfAbsent(id, now)
+                    val busy = s.positions.isNotEmpty() || s.orders.isNotEmpty()
+                    val near = s.positions.isNotEmpty() && (riskOf(s, marks).roomFraction ?: 1.0) < RISK_NEAR_ROOM
+                    val every = (if (near) RISK_NEAR_MS else if (busy) RISK_REFRESH_MS else RISK_IDLE_MS) * (if (vis) 1 else 2)
+                    val late = now - (riskAt[id] ?: 0L) - every
+                    if (late >= 0) Triple(id, busy, late) else null
+                }.sortedWith(compareByDescending<Triple<String, Boolean, Long>> { it.second }.thenByDescending { it.third })
+                for ((id, busy, _) in due.take(2)) {
+                    val cross = vis && busy && now - (crossAt[id] ?: now) >= CROSS_CHECK_MS
+                    riskAt[id] = now
+                    if (cross) crossAt[id] = now
+                    refreshAccount(key, id, crossCheck = cross)
+                }
+                delay(5_000)
             }
         }
     }
@@ -768,7 +843,10 @@ class Repo(val prefs: Prefs) {
     private suspend fun refreshAccount(key: String, id: String, crossCheck: Boolean = true) {
         val acc = runCatching { rest.account(key, id) }.onFailure { Log.w(TAG, "account $id: ${it.message}") }.getOrNull() ?: return
         account.mergeRisk(acc)
-        if (acc.status == "active" && System.currentTimeMillis() - (policyAt[id] ?: 0) > 600_000) {
+        // Policies: every 10 min for accounts in play, every 30 min for the rest (and at once after a rejection).
+        val st = account.accounts.value[id]
+        val inPlay = st == null || st.positions.isNotEmpty() || st.orders.isNotEmpty() || id == _tradeAccount.value
+        if (acc.status == "active" && System.currentTimeMillis() - (policyAt[id] ?: 0) > (if (inPlay) 600_000 else 1_800_000)) {
             runCatching { rest.tradingPolicy(key, id) }.onSuccess { pol ->
                 policyAt[id] = System.currentTimeMillis(); _policies.update { it + (id to pol) }
                 Competitions.ids = if (pol.competition != null) Competitions.ids + id else Competitions.ids - id
@@ -853,6 +931,7 @@ class Repo(val prefs: Prefs) {
             extrasLoadedAt >= Opens.dayStart()) return
         val day = opensDay
         extrasJob = scope.launch {
+            extrasStopped = false
             runCatching { AssetClasses.load(http) }.onSuccess {
                 if (it.isNotEmpty()) { _classes.value = it; prefs.assetClasses = AssetClasses.encode(it) }
             }
@@ -882,15 +961,21 @@ class Repo(val prefs: Prefs) {
                 for (m in list) launch {
                     gate.acquire()
                     try {
+                        // Hidden or paused halfway: the rest waits for the next load (this one isn't marked done).
+                        if (!_visible.value || market.isPaused) { extrasStopped = true; return@launch }
                         val oi = runCatching { oiHistory.change24h(m.provider, m.coin) }.getOrNull()
                         // Shown straight away: it comes from the venue, not from MFP's rationed history.
                         if (oi != null) _extras.update { it + (m.marketId to (it[m.marketId] ?: MarketExtra()).copy(oi24h = oi)) }
-                        val days = market.candleHistory(m.provider, m.coin, "1d", 8)
+                        // 40 daily bars: the same request as the charts' and sessions' daily history, so one
+                        // cached answer (kept until the day rolls) serves them all.
+                        val days = market.candleHistory(m.provider, m.coin, "1d", 40)
                         // Custom open time: today's open from hourly candles (UTC days don't line up).
                         val hours = if (Opens.custom) runCatching { market.candleHistory(m.provider, m.coin, "1h", 30) }.getOrNull() else null
                         val week = if (days.size >= 2) {
                             val ref = if (days.size >= 8) days[days.size - 8].c else days.first().o
-                            if (ref > 0) (days.last().c / ref - 1) * 100 else null
+                            // The daily bars are cached all day: the live price, not their last close, ends the week.
+                            val last = market.freshMark(m.feedKey, 60_000) ?: days.last().c
+                            if (ref > 0) (last / ref - 1) * 100 else null
                         } else null
                         // Answers that arrive after the day has turned belong to yesterday.
                         if (day != opensDay) return@launch
@@ -905,8 +990,11 @@ class Repo(val prefs: Prefs) {
                 }
             }
             if (day != opensDay) return@launch
-            extrasLoadedAt = ServerClock.now()
             saveOpens()
+            if (extrasStopped) return@launch
+            extrasLoadedAt = ServerClock.now()
         }
     }
+    /** The last overview-extras load stopped early (hidden or paused): not counted as done. */
+    @Volatile private var extrasStopped = false
 }

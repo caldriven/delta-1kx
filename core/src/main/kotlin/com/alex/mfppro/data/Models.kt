@@ -115,9 +115,25 @@ data class Order(
     val filledSize: Double? = null,
     val cancelReason: String? = null,
     val rejectReason: String? = null,
+    /** When a stop-limit's trigger fired and its limit went to the book (ISO time or epoch number, as MFP sends it). */
+    val stopTriggeredAt: kotlinx.serialization.json.JsonElement? = null,
+    val triggeredAt: kotlinx.serialization.json.JsonElement? = null,
+    /** Bracket links: the entry this exit belongs to, and an entry's TP and SL children. */
+    val parentOrderId: String? = null,
+    val takeProfitOrderId: String? = null,
+    val stopLossOrderId: String? = null,
     /** Set by Repo.exitsOf when this resting limit covers the whole position: it is the position's TP. */
     @kotlinx.serialization.Transient val restingTp: Boolean = false,
 ) {
+    /** When MFP armed this stop (its trigger fired, the limit now works), epoch ms; null while it still waits. */
+    val armedAt: Long?
+        get() = listOfNotNull(stopTriggeredAt, triggeredAt).firstNotNullOfOrNull { e ->
+            val c = (e as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it !is kotlinx.serialization.json.JsonNull }?.content
+                ?: return@firstNotNullOfOrNull null
+            c.toDoubleOrNull()?.let { if (it < 1e11) (it * 1000).toLong() else it.toLong() }
+                ?: runCatching { java.time.Instant.parse(c).toEpochMilli() }.getOrNull()
+        }
+
     /**
      * A plain reduce-only limit resting on the book (no trigger, not a chase). Repo.exitsOf treats a
      * full-size one as the position's take profit; it lives outside MFP's TP/SL batch.
@@ -176,7 +192,21 @@ data class Stats(
     val nextFundingTime: Long? = null,
     val openInterestUsd: Double? = null,
     val dayNtlVlm: Double? = null,
-)
+    /** Funding per hour, whatever the venue's interval (decimal, 0.0001 = 0.01%). */
+    val fundingHourly: Double? = null,
+    /** The venue's last settled funding, when MFP publishes it. */
+    val fundingSnapshot: FundingSnapshot? = null,
+) {
+    data class FundingSnapshot(
+        val fundingRate: Double? = null,
+        val fundingPrice: Double? = null,
+        val fundingIntervalHours: Double? = null,
+        val nextFundingTime: Long? = null,
+        val observedAt: Long? = null,
+        /** "mark", "index", "oracle"…: which price the rate was set against. */
+        val fundingPriceKind: String? = null,
+    )
+}
 data class OiPoint(val time: Long, val oi: Double)
 
 /** One execution from GET /v1/fills; realized PnL is non-zero on fills that reduced or closed a position. */

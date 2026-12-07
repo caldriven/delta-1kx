@@ -166,6 +166,7 @@ class SmartMarket(private val repo: Repo) {
                 }
                 val cid = "$PREFIX$runId-${orders + 1}"
                 lastBookTime = book.time; lastSendAt = now
+                val heldBefore = held()
                 val r = repo.trade.placeOrder(key, buildJsonObject {
                     put("client_order_id", cid)
                     put("account_id", rq.accountId); put("market_id", m.marketId)
@@ -192,19 +193,45 @@ class SmartMarket(private val repo: Repo) {
                         var o = r.order
                         var done = SmartPlan.executed(o, s)
                         if (done == null) {
-                            // Still executing: ask MFP for the outcome; the fill also arrives on the account stream.
-                            val until = System.currentTimeMillis() + 5_000
-                            while (done == null && System.currentTimeMillis() < until) {
-                                delay(400)
-                                val cur = o?.id?.let { id -> runCatching { repo.trade.order(key, id) }.getOrNull() }
-                                if (cur != null) { o = cur; done = SmartPlan.executed(cur, s) }
-                                if (done == null && o?.id == null) done = fills[cid]?.second
+                            // Still executing: the account stream brings the outcome (a fill for this piece, the order
+                            // leaving the book, the position growing). MFP is asked at most twice, at 1.5 s and 4 s,
+                            // in case the stream is behind: polling every piece would eat the key's read budget.
+                            val sentAt = System.currentTimeMillis()
+                            val id = o?.id
+                            var seenOnBook = false
+                            var goneAt = -1L
+                            var asked = 0
+                            while (done == null && System.currentTimeMillis() - sentAt < 5_000) {
+                                delay(100)
+                                val t = System.currentTimeMillis() - sentAt
+                                val got = fills[cid]?.second ?: 0.0
+                                val h = held()
+                                val grew = if (h != null && heldBefore != null) (h - heldBefore) * (if (rq.buy) 1 else -1) else 0.0
+                                val live = if (id != null) repo.account.accounts.value[rq.accountId]?.orders?.get(id) else null
+                                if (live != null) {
+                                    seenOnBook = true
+                                    val ex = SmartPlan.executed(live, s)
+                                    if (ex != null) { o = live; done = ex; break }
+                                }
+                                if (got >= s - 1e-9 || grew >= s - 1e-9) { done = s; break }
+                                if (seenOnBook && live == null) {
+                                    // Off the book: give its fill a moment to arrive, then take what has been seen.
+                                    if (goneAt < 0) goneAt = t
+                                    else if (t - goneAt >= 500) { done = maxOf(got, grew).coerceIn(0.0, s); break }
+                                    continue
+                                }
+                                if (id != null && asked < 2 && t >= (if (asked == 0) 1_500L else 4_000L)) {
+                                    asked++
+                                    val cur = runCatching { repo.trade.order(key, id) }.getOrNull()
+                                    if (cur != null) { o = cur; done = SmartPlan.executed(cur, s) }
+                                }
                             }
+                            if (done == null && id == null && fills[cid] != null) done = fills[cid]?.second
                         }
                         val seen = fills[cid]
                         if (done == null) {
                             // An IOC order should never rest; if it somehow does, take it off the book.
-                            o?.id?.let { id -> if (repo.account.accounts.value[rq.accountId]?.orders?.containsKey(id) == true) repo.trade.cancelOrder(key, id) }
+                            o?.id?.let { id -> if (repo.account.accounts.value[rq.accountId]?.orders?.containsKey(id) == true) repo.trade.cancelOrder(key, id, rq.accountId) }
                             if (seen != null) { filled += seen.second; cost += seen.first * seen.second }
                             why = "piece $orders was not confirmed in 5s: check the position before sending more"; break
                         }
@@ -231,9 +258,9 @@ class SmartMarket(private val repo: Repo) {
         val avg = if (filled > 0) com.alex.mfppro.ui.fmtPrice(cost / filled) else ""
         val summary = "${fmtSz(filled)} ${m.symbol} at avg $avg, worst ${worst?.let { com.alex.mfppro.ui.fmtPrice(it) } ?: ""} · $orders orders"
         when {
-            why == null && filled > 0 -> repo.smartEvent(label, true, "Filled", summary)
-            filled > 0 -> repo.smartEvent(label, false, "Partly filled", "$summary. ${fmtSz(rq.size - filled)} not sent: $why")
-            else -> repo.smartEvent(label, false, if (why == "stopped") "Stopped" else "Not filled", why ?: "Size below the market minimum")
+            why == null && filled > 0 -> repo.smartEvent(label, true, "Filled", summary, rq.accountId)
+            filled > 0 -> repo.smartEvent(label, false, "Partly filled", "$summary. ${fmtSz(rq.size - filled)} not sent: $why", rq.accountId)
+            else -> repo.smartEvent(label, false, if (why == "stopped") "Stopped" else "Not filled", why ?: "Size below the market minimum", rq.accountId)
         }
         // Exits go on once, for what actually filled.
         if (filled > 0 && !rq.reduceOnly && (rq.tp != null || rq.sl != null)) {

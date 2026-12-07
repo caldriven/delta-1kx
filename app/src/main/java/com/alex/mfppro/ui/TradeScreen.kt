@@ -334,7 +334,19 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
                 .map { FillMark(it.settledAt ?: it.requestedAt, it.side == "buy", it.fillPrice) }
         }
         load()
-        repo.account.fills.collect { delay(1500); load() }
+        // New fills come in on the account stream and are added as they are; a fill that doesn't read
+        // as one reloads the list, at most once per 30 s (fills count against the key's read budget).
+        var loadedAt = System.currentTimeMillis()
+        repo.account.fills.collect { j ->
+            val f = repo.fillOf(j)
+            if (f != null) {
+                val mk = FillMark(f.settledAt ?: f.requestedAt, f.side == "buy", f.fillPrice)
+                if (f.accountId == id && (f.marketId == market.marketId || f.symbol.equals(market.symbol, true)) && mk !in fillMarks)
+                    fillMarks = fillMarks + mk
+            } else if (System.currentTimeMillis() - loadedAt > 30_000) {
+                loadedAt = System.currentTimeMillis(); delay(1500); load()
+            }
+        }
     }
     fun pctAway(px: Double) = mark?.let { fmtPct((px / it - 1) * 100) } ?: ""
     // Resting entry orders in this market (not TP/SL, which ride on the position), plus the draft limit.

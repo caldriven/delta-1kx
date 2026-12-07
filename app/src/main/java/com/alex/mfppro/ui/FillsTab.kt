@@ -51,14 +51,25 @@ fun FillsTab(repo: Repo, acc: AccountState?, market: Market, onPickMarket: (Stri
         FillDetailSheet(repo, d, onOpenChart = { detail = null; onPickMarket(d.marketId) }) { detail = null }
     }
     val id = acc?.account?.id
-    // Reload when a position opens or closes on this account.
-    val posKey = acc?.positions?.keys?.sorted()?.joinToString()
     val tick by repo.refreshTick.collectAsStateWithLifecycle()
-    LaunchedEffect(id, reload, posKey, tick) {
+    LaunchedEffect(id, reload, tick) {
         if (id == null) return@LaunchedEffect
         error = null
         if (fills?.firstOrNull()?.accountId != id) { fills = null; shown = 30 }
         runCatching { repo.fills(id, maxPages = 5) }.onSuccess { fills = it }.onFailure { error = it.message ?: "Couldn't load fills" }
+        // New fills arrive on the account stream and go on top of the list as they are, instead of
+        // reloading up to five pages per fill; one that doesn't read as a fill reloads, at most every 30 s.
+        var loadedAt = System.currentTimeMillis()
+        repo.account.fills.collect { j ->
+            val f = repo.fillOf(j)
+            if (f != null) {
+                val cur = fills
+                if (f.accountId == id && cur != null && cur.none { it.id == f.id }) fills = listOf(f) + cur
+            } else if (System.currentTimeMillis() - loadedAt > 30_000) {
+                loadedAt = System.currentTimeMillis()
+                runCatching { repo.fills(id, maxPages = 5) }.onSuccess { fills = it }
+            }
+        }
     }
     val list = fills.orEmpty().filter { all || it.marketId == market.marketId || it.symbol.equals(market.symbol, true) }
     Column(Modifier.padding(bottom = 8.dp)) {

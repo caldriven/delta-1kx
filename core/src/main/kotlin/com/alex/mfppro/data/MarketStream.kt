@@ -5,7 +5,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -38,11 +40,33 @@ private const val FLUSH_MS = 100L
 private const val MAX_TRADES = 80
 private const val MAX_CANDLES = 1500
 private const val MAX_OI = 5000
-// candles.history: MFP allows 30 a minute per key. All requests / the share bulk loads may use.
-private const val HISTORY_PER_MIN = 27
-private const val HISTORY_BULK_PER_MIN = 21
+// candles.history: MFP allows 30 a minute per key, shared by every device on it. Per device: all
+// requests / the share bulk loads may use, so two devices on one key stay under 30 together.
+private const val HISTORY_PER_MIN = 14
+private const val HISTORY_BULK_PER_MIN = 10
+/** An empty or failed one-off answer is not asked again for this long. */
+private const val HISTORY_MISS_MS = 15 * 60_000L
+/** A provider that failed a history request (HistoryFetchFailed, not transport) is left alone this long. */
+private const val PROVIDER_FAIL_MS = 10 * 60_000L
+/** marketStats symbols per subscription (MFP: 1..32). */
+private const val STATS_BATCH = 32
+/** Providers MFP has retired: no data, so never subscribed or asked for history. */
+val RETIRED_PROVIDERS = setOf("fpx", "lighter")
 /** Completes a history request the server turned down for rate: wait and ask again. */
 private val RATE_LIMITED: JsonElement = kotlinx.serialization.json.JsonPrimitive("rate_limited")
+/** Completes a history request that failed on the way (socket drop, upstream transport): retry with backoff. */
+private val TRANSPORT: JsonElement = kotlinx.serialization.json.JsonPrimitive("transport")
+/** Completes a history request the provider itself failed: mark it failed for a while. */
+private val PROVIDER_FAILED: JsonElement = kotlinx.serialization.json.JsonPrimitive("provider_failed")
+
+/** Retry-After as seconds or as an HTTP date, in milliseconds from now. */
+private fun streamRetryAfterMs(h: String?): Long? {
+    val v = h?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    v.toLongOrNull()?.let { return it * 1000 }
+    return runCatching {
+        java.time.ZonedDateTime.parse(v, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli() - System.currentTimeMillis()
+    }.getOrNull()?.coerceAtLeast(0)
+}
 
 data class Sub(val channel: String, val provider: String, val coin: String, val interval: String? = null) {
     val feed get() = feedKey(provider, coin)
@@ -126,7 +150,9 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
 
     private var ws: WebSocket? = null
     private var gen = 0
-    private var paused = false
+    /** Read off the stream thread too (bulk history loads stop while paused). */
+    @Volatile private var paused = false
+    val isPaused get() = paused
     private var attempt = 0
     private var reconnectJob: Job? = null
 
@@ -144,6 +170,25 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
     val feedAuth = _feedAuth.asStateFlow()
     /** Subscriptions the server turned down (bad filter, over a limit): not re-sent until released or reconnected. */
     private val rejected = HashMap<Sub, String>()
+    /** One-line notices for the user (a refused subscription), each reason once per session. */
+    private val _notices = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val notices = _notices.asSharedFlow()
+    private val noticed = HashSet<String>()
+    /**
+     * marketStats goes out in batches: per provider, up to [STATS_BATCH] symbols a subscription,
+     * instead of one each (the overview alone held ~110 of the socket's 256). Callers still
+     * acquire/release one (provider, coin) each; events map back by provider + symbol.
+     */
+    private val statsBatches = HashMap<Int, Pair<String, List<String>>>()
+    private var rebatchJob: Job? = null
+    /** Per subscription key: `end` frames in a row and when the last came, for the resubscribe backoff. */
+    private val endCount = HashMap<String, Int>()
+    private val endAt = HashMap<String, Long>()
+    /** Replacement-socket subscriptions still owing a sub_ok, and those whose snapshot hasn't ended. */
+    private val drainAwaitOk = HashSet<Int>()
+    private val drainAwaitEnd = HashSet<Int>()
+    /** X-Developer-Feed-Auth "unverified" upgrades in a row (reconnects back off). */
+    private var unverifiedStreak = 0
     /** The socket the server is draining: still read for prices until its replacement has its snapshot. */
     private var draining: WebSocket? = null
     private var drainJob: Job? = null
@@ -242,7 +287,11 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         // A socket still connecting has nothing to answer with yet; the silence check covers it.
         if (!_live.value) return@launch
         probeAt = System.currentTimeMillis(); lastPingAt = probeAt
-        socket.send("""{"op":"req","id":${nextId++},"method":"ping"}""")
+        val id = nextId++
+        // Recorded like the regular pings, so the answer refreshes the clock and isn't taken for a history reply.
+        pingSent[id] = probeAt
+        if (pingSent.size > 20) pingSent.keys.minOrNull()?.let { pingSent.remove(it) }
+        socket.send("""{"op":"req","id":$id,"method":"ping"}""")
     }
 
     private val oneShots = HashMap<Int, CompletableDeferred<JsonElement?>>()
@@ -261,26 +310,45 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
     private var historyHoldUntil = 0L
     private var rateLoggedAt = 0L
 
-    /** Wait for room in the per-minute budget, then take it. */
-    private suspend fun awaitHistoryBudget(bulk: Boolean) {
+    /** Wait for room in the per-minute budget, then take it. Returns the token, for [refundHistory]. */
+    private suspend fun awaitHistoryBudget(bulk: Boolean): Long {
         val limit = if (bulk) HISTORY_BULK_PER_MIN else HISTORY_PER_MIN
         while (true) {
-            val wait = withContext(serial) {
+            val (wait, token) = withContext(serial) {
                 val now = System.currentTimeMillis()
                 while (historySent.isNotEmpty() && now - historySent.first() >= 60_000) historySent.removeFirst()
                 val budgetWait = if (historySent.size < limit) 0L else historySent[historySent.size - limit] + 60_000 - now
                 val w = maxOf(budgetWait, historyHoldUntil - now)
                 if (w <= 0) historySent.addLast(now)
-                w
+                w to now
             }
-            if (wait <= 0) return
+            if (wait <= 0) return token
             delay(wait + 20)
         }
     }
 
-    private class Cached(val at: Long, val candles: List<Candle>)
+    /** A token taken for a request that never went out (the socket dropped): give it back. Stream thread. */
+    private fun refundHistory(token: Long) { historySent.remove(token) }
+
+    /** A live, unpaused socket to send history on; waits up to 10 s for one. False when paused or still down. */
+    private suspend fun awaitLive(): Boolean {
+        for (i in 0 until 20) {
+            if (paused) return false
+            if (withContext(serial) { ws != null && _live.value }) return true
+            delay(500)
+        }
+        return false
+    }
+
+    /** [limit]: bars asked for; a cached answer to a bigger request serves a smaller one. */
+    private class Cached(val at: Long, val candles: List<Candle>, val limit: Int)
+    /** Keyed provider|coin|interval: one entry per series, whatever the bar count. */
     private val historyCache = java.util.concurrent.ConcurrentHashMap<String, Cached>()
     private val historyInFlight = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<List<Candle>?>>()
+    /** provider|coin|interval -> until when an empty or failed answer is reused instead of asking again. */
+    private val historyMiss = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    /** provider|coin|interval -> until when the provider is taken as failing it (HistoryFetchFailed). */
+    private val providerFailedUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     /**
      * A cached answer is good for [cacheMs], but never across the start of a new bar, and only a
@@ -294,6 +362,12 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         val bar = Math.floorDiv(now, ms)
         if (Math.floorDiv(at, ms) != bar) return false
         val hasRunningBar = (c.candles.lastOrNull()?.openTime ?: 0L) >= bar * ms
+        // Daily and longer bars are kept until the day rolls (the UTC bar above, or the app's own
+        // daily open): what they are read for (opens, the week's change) doesn't move within the day.
+        if (ms >= 86_400_000L) {
+            if (at < Opens.dayStart()) return false
+            return hasRunningBar || now - at < if (now - bar * ms < 10 * 60_000L) 60_000L else cacheMs(interval)
+        }
         return now - at < if (hasRunningBar) cacheMs(interval) else 60_000L
     }
 
@@ -315,12 +389,31 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
      * manual refresh all ask for the same bars, and the server allows 30 requests a minute.
      */
     suspend fun candleHistory(provider: String, coin: String, interval: String, limit: Int): List<Candle> {
-        val key = "$provider|$coin|$interval|$limit"
-        historyCache[key]?.let { if (current(it, interval)) return it.candles }
+        if (provider in RETIRED_PROVIDERS) return emptyList()
+        val series = candleKey(provider, coin, interval)
+        val now = System.currentTimeMillis()
+        // A bigger answer still current serves a smaller request (the last [limit] bars of it).
+        historyCache[series]?.let { if (it.limit >= limit && current(it, interval)) return it.candles.takeLast(limit) }
+        // Empty or failed lately (closed or delisted market, failing provider): don't spend the allowance again.
+        if (now < (historyMiss[series] ?: 0L) || now < (providerFailedUntil[series] ?: 0L)) return emptyList()
+        // Paused (app in the background): bulk loads wait for the foreground rather than queue up.
+        if (paused) return emptyList()
+        val key = "$series|$limit"
         val fresh = scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
-                bulkSlots.withPermit { requestHistory(provider, coin, interval, limit, bulk = true) }
-                    ?.also { if (it.isNotEmpty()) historyCache[key] = Cached(System.currentTimeMillis(), it) }
+                val list = bulkSlots.withPermit { requestHistory(provider, coin, interval, limit, bulk = true) }
+                val at = System.currentTimeMillis()
+                if (!list.isNullOrEmpty()) {
+                    historyMiss.remove(series)
+                    // A smaller answer doesn't push out a bigger one that is still good.
+                    val old = historyCache[series]
+                    if (old == null || old.limit <= limit || !current(old, interval)) historyCache[series] = Cached(at, list, limit)
+                } else if (list != null || (!paused && withContext(serial) { _live.value })) {
+                    // Empty, or failed on a working socket: not asked again for a while. Failing because
+                    // the socket was down or the app paused says nothing about the market, so isn't cached.
+                    historyMiss[series] = at + HISTORY_MISS_MS
+                }
+                list
             } finally { historyInFlight.remove(key) }
         }
         val running = historyInFlight.putIfAbsent(key, fresh)
@@ -334,33 +427,48 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
      * the time it names and asks again instead of giving up.
      */
     private suspend fun requestHistory(provider: String, coin: String, interval: String, limit: Int, bulk: Boolean = false, startTime: Long? = null): List<Candle>? {
-        for (round in 0 until 4) {
-            awaitHistoryBudget(bulk)
+        if (provider in RETIRED_PROVIDERS) return null
+        val series = candleKey(provider, coin, interval)
+        var transportFails = 0
+        for (round in 0 until 6) {
+            if (System.currentTimeMillis() < (providerFailedUntil[series] ?: 0L)) return null
+            // No budget is spent on a socket that is down: wait for it first (and give the token back
+            // if it drops between taking one and sending).
+            if (!awaitLive()) return null
+            val token = awaitHistoryBudget(bulk)
             val d = CompletableDeferred<JsonElement?>()
-            var sent = false
-            // Send once; retry only while the socket is down.
-            for (attempt in 0 until 20) {
-                sent = allSlots.withPermit {
-                    val ok = withContext(serial) {
-                        val socket = ws?.takeIf { _live.value } ?: return@withContext false
-                        val id = nextId++
-                        oneShots[id] = d
-                        socket.send(buildJsonObject {
-                            put("op", "req"); put("id", id); put("method", "candles.history")
-                            put("payload", buildJsonObject { put("provider", provider); put("symbol", coin); put("interval", interval); put("limit", limit); startTime?.let { put("startTime", it) } })
-                        }.toString())
-                        true
-                    }
-                    // The slot is held until the answer is in: the server runs 4 at a time.
-                    if (ok && withTimeoutOrNull(10_000) { d.await(); true } == null) d.complete(null)
-                    ok
+            val sent = allSlots.withPermit {
+                var id = 0
+                val ok = withContext(serial) {
+                    val socket = ws?.takeIf { _live.value && !paused } ?: run { refundHistory(token); return@withContext false }
+                    id = nextId++
+                    oneShots[id] = d
+                    socket.send(buildJsonObject {
+                        put("op", "req"); put("id", id); put("method", "candles.history")
+                        put("payload", buildJsonObject { put("provider", provider); put("symbol", coin); put("interval", interval); put("limit", limit); startTime?.let { put("startTime", it) } })
+                    }.toString())
+                    true
                 }
-                if (sent) break
-                delay(500)
+                // The slot is held until the answer is in: the server runs 4 at a time.
+                if (ok && withTimeoutOrNull(10_000) { d.await(); true } == null) {
+                    // No answer: forget the id, so a late one isn't matched to nothing forever.
+                    withContext(serial) { oneShots.remove(id) }
+                    d.complete(null)
+                }
+                ok
             }
-            if (!sent) return null
+            if (!sent) continue
             val res = d.await()
             if (res === RATE_LIMITED) continue
+            if (res === TRANSPORT) {
+                // Failed on the way (socket dropped, venue connection hiccup): try again, waiting longer each time.
+                delay(minOf(16_000L, 1_000L shl transportFails++) + Random.nextLong(0, 500))
+                continue
+            }
+            if (res === PROVIDER_FAILED) {
+                providerFailedUntil[series] = System.currentTimeMillis() + PROVIDER_FAIL_MS
+                return null
+            }
             val arr = res as? JsonArray ?: return null
             return arr.mapNotNull { e ->
                 val c = e as? JsonObject ?: return@mapNotNull null
@@ -372,20 +480,33 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
 
     /** A history request was turned down: remember the wait the server names, if any. */
     private fun historyRefused(f: JsonObject, text: String) {
-        val wait = f.obj("error")?.long("retryAfterMs")
+        val err = f.obj("error")
+        val code = err?.str("code")
+        // HistoryFetchFailed names where it broke: "transport" is worth retrying, anything else is the provider's own failure.
+        val source = err?.str("source") ?: err?.obj("details")?.str("source")
+        // retryAfterMs at the error, in its details, or on the frame itself, depending on the server version.
+        val wait = err?.long("retryAfterMs") ?: err?.obj("details")?.long("retryAfterMs") ?: err?.obj("data")?.long("retryAfterMs") ?: f.long("retryAfterMs")
         val now = System.currentTimeMillis()
-        if (wait != null) {
-            // Over the per-minute limit (other sockets on the key count too): hold every history
-            // request for that long; the asker then tries again.
-            historyHoldUntil = maxOf(historyHoldUntil, now + wait.coerceIn(0, 60_000) + 50)
-            if (now - rateLoggedAt > 10_000) { rateLoggedAt = now; Log.w(TAG, "history rate limited, waiting ${wait}ms") }
-        } else Log.w(TAG, "request failed: $text")
-        f.long("id")?.toInt()?.let { oneShots.remove(it)?.complete(if (wait != null) RATE_LIMITED else null) }
+        val outcome = when {
+            wait != null -> {
+                // Over the per-minute limit (other sockets on the key count too): hold every history
+                // request for that long; the asker then tries again.
+                historyHoldUntil = maxOf(historyHoldUntil, now + wait.coerceIn(0, 60_000) + 50)
+                if (now - rateLoggedAt > 10_000) { rateLoggedAt = now; Log.w(TAG, "history rate limited, waiting ${wait}ms") }
+                RATE_LIMITED
+            }
+            code == "HistoryFetchFailed" && source == "transport" -> { Log.w(TAG, "history transport failure, retrying: $text"); TRANSPORT }
+            code == "HistoryFetchFailed" -> { Log.w(TAG, "history provider failure (${err?.str("provider") ?: "?"}/${source ?: "?"}): $text"); PROVIDER_FAILED }
+            else -> { Log.w(TAG, "request failed: $text"); null }
+        }
+        f.long("id")?.toInt()?.let { oneShots.remove(it)?.complete(outcome) }
     }
 
     fun reconnect() = scope.launch(serial) { if (!paused && refs.isNotEmpty()) { attempt = 0; connect() } }
 
     fun acquire(sub: Sub) = scope.launch(serial) {
+        // Retired venues carry no data: skipped quietly (release then finds nothing to drop).
+        if (sub.provider in RETIRED_PROVIDERS) return@launch
         val n = (refs[sub] ?: 0) + 1
         refs[sub] = n
         if (n == 1) {
@@ -399,6 +520,7 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         if (n > 0) { refs[sub] = n; return@launch }
         refs.remove(sub)
         rejected.remove(sub)
+        if (sub.channel == "marketStats") { scheduleRebatch(); return@launch }
         activeIds.remove(sub)?.let { id ->
             idToSub.remove(id)
             ws?.send("""{"op":"unsub","id":$id}""")
@@ -467,14 +589,14 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
      */
     private fun connect(keepOld: Boolean = false) {
         reconnectJob?.cancel()
-        if (_blocked.value != null) { ws?.cancel(); ws = null; _live.value = false; return }
+        if (_blocked.value != null) { ws?.cancel(); ws = null; closeDraining(); _live.value = false; return }
         // Every caller reconnects for a reason, but a flapping feed must not burn MFP's
         // 30 admissions a minute (burst 10): past 8 in a minute, wait for the oldest to age out.
         val now = System.currentTimeMillis()
         while (admissions.isNotEmpty() && now - admissions.first() > 60_000) admissions.removeFirst()
         // A server drain is MFP's own request and always gets its replacement.
         if (!keepOld && admissions.size >= 8) {
-            val wait = admissions.first() + 60_000 - now + Random.nextLong(0, 1_000)
+            val wait = admissions.first() + 60_000 - now + Random.nextLong(0, 3_000)
             Log.w(TAG, "reconnecting too often, next try in ${wait / 1000}s")
             // A socket that still works keeps running meanwhile; only a dead one is dropped.
             if (ws == null || !_live.value) { gen++; ws?.cancel(); ws = null; _live.value = false }
@@ -484,7 +606,9 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         admissions.addLast(now)
         gen++
         if (keepOld) draining = ws
-        else { ws?.cancel(); draining?.cancel(); draining = null; drainJob?.cancel() }
+        // A socket still being drained stays open (and read) until a replacement is live and has
+        // its snapshots, also when an earlier replacement failed: it is the only data meanwhile.
+        else { ws?.cancel(); drainJob?.cancel() }
         val myGen = gen
         lastFrameAt = now
         probeAt = 0
@@ -492,8 +616,10 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         if (!keepOld && booksBuf.isNotEmpty()) { booksBuf.clear(); bookMidAt.clear(); dirty += "books" }
         // IDs and sub mappings belong to one connection. On a drain the old socket still answers the
         // requests it was sent (ids keep counting up, so they never clash with the new socket's).
-        activeIds.clear(); idToSub.clear(); rejected.clear()
-        if (!keepOld) { pingSent.clear(); oneShots.values.forEach { it.complete(null) }; oneShots.clear() }
+        activeIds.clear(); idToSub.clear(); rejected.clear(); statsBatches.clear(); rebatchJob?.cancel()
+        drainAwaitOk.clear(); drainAwaitEnd.clear()
+        // History asked on the old socket was lost on the way: the askers retry it on the new one.
+        if (!keepOld) { pingSent.clear(); oneShots.values.forEach { it.complete(TRANSPORT) }; oneShots.clear() }
         upstreamAgeMs = null
         // OkHttp offers permessage-deflate on every upgrade by itself, which MFP requires.
         val req = Request.Builder().url(URL).apply { key?.let { header("Authorization", "Bearer $it") } }.build()
@@ -511,9 +637,27 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
                     if (auth != null && auth != "authenticated") Log.w(TAG, "feed auth: $auth (enforced from ${enforceAt ?: "a later date"}), extensions: $ext")
                     else Log.i(TAG, "connected, feed auth: ${auth ?: "n/a"}, extensions: ${ext ?: "none"}")
                     _live.value = true
-                    refs.keys.forEach { send(it) }
-                    // The replacement's snapshots are arriving now; close the draining socket shortly after.
-                    if (draining != null) drainJob = scope.launch(serial) { delay(5_000); closeDraining() }
+                    refs.keys.forEach { if (it.channel != "marketStats") send(it) }
+                    rebatch()
+                    // The replacement's snapshots are arriving now: the draining socket is closed once every
+                    // subscription that announces a snapshot boundary has ended it, or after 5 s at most.
+                    if (draining != null) {
+                        drainAwaitOk.clear(); drainAwaitOk += activeIds.values; drainAwaitOk += statsBatches.keys
+                        drainAwaitEnd.clear()
+                        drainJob?.cancel()
+                        drainJob = scope.launch(serial) { delay(5_000); closeDraining() }
+                        if (drainAwaitOk.isEmpty()) closeDraining()
+                    }
+                    // "unverified": MFP couldn't check the key this time; docs say reconnect after a few seconds.
+                    // Once per connection, through connect() so it counts against the admissions cap, and
+                    // backing off if it keeps happening.
+                    if (auth == "unverified") {
+                        val wait = minOf(300_000L, Random.nextLong(3_000, 5_000) shl minOf(unverifiedStreak, 6)) + Random.nextLong(0, 1_000)
+                        unverifiedStreak++
+                        Log.w(TAG, "feed auth unverified, reconnecting in ${wait / 1000}s")
+                        reconnectJob?.cancel()
+                        reconnectJob = scope.launch(serial) { delay(wait); if (myGen == gen && !paused) connect() }
+                    } else if (auth == "authenticated") unverifiedStreak = 0
                 }
             }
 
@@ -555,6 +699,19 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         drainJob?.cancel()
         draining?.close(1000, "replaced")
         draining = null
+        drainAwaitOk.clear(); drainAwaitEnd.clear()
+    }
+
+    /** A replacement subscription finished its snapshot (or ended, or was refused): nothing more to wait for from it. */
+    private fun drainEnded(id: Int) {
+        if (draining == null) return
+        drainAwaitOk.remove(id); drainAwaitEnd.remove(id)
+        maybeCloseDraining()
+    }
+
+    /** Every replacement subscription answered and every snapshot boundary passed: the old socket can go. */
+    private fun maybeCloseDraining() {
+        if (draining != null && drainJob?.isActive == true && drainAwaitOk.isEmpty() && drainAwaitEnd.isEmpty()) closeDraining()
     }
 
     /**
@@ -578,6 +735,8 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
     private fun onDrop(upgrade: Response?, closeCode: Int?, reason: String?) {
         ws = null
         _live.value = false
+        // The replacement died: the socket being drained (if any) stays the source until another one is live.
+        drainJob?.cancel(); drainAwaitOk.clear(); drainAwaitEnd.clear()
         val status = upgrade?.code
         val permanent = when {
             status == 400 || closeCode == 4003 -> "MFP refused the feed: ${reason ?: "compression_required"} (permessage-deflate)"
@@ -590,14 +749,16 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
             Log.e(TAG, permanent)
             _blocked.value = permanent
             reconnectJob?.cancel()
+            closeDraining()
             return
         }
         if (paused || refs.isEmpty()) return
-        val retryAfter = upgrade?.header("Retry-After")?.toLongOrNull()?.times(1000)
+        // Seconds or an HTTP date.
+        val retryAfter = streamRetryAfterMs(upgrade?.header("Retry-After"))
         // 5 sockets per key: another device or window holds them. Wait a while rather than hammer.
         val tooMany = closeCode == 4029 || reason == "too_many_connections"
         val base = minOf(30_000L, 500L shl minOf(attempt, 6))
-        val backoff = maxOf(retryAfter ?: 0L, if (tooMany) 60_000L else base) + Random.nextLong(0, 1_000)
+        val backoff = maxOf(retryAfter ?: 0L, if (tooMany) 60_000L else base) + Random.nextLong(0, 3_000)
         if (tooMany) Log.w(TAG, "too many market sockets on this key (max 5), retrying in ${backoff / 1000}s")
         attempt++
         reconnectJob = scope.launch(serial) { delay(backoff); connect() }
@@ -606,6 +767,8 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
     private fun send(sub: Sub) {
         val socket = ws ?: return
         if (sub in rejected) return
+        // Batched per provider; several acquires in a row go out as one change.
+        if (sub.channel == "marketStats") { scheduleRebatch(); return }
         val id = nextId++
         activeIds[sub] = id
         idToSub[id] = sub
@@ -622,6 +785,73 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
             put("op", "sub"); put("id", id); put("channel", sub.channel); put("payload", payload)
         }.toString())
         if (sub.channel == "candles" && sub.interval != null) loadChartHistory(sub)
+    }
+
+    /** Re-batch marketStats shortly: a screen acquiring a hundred markets makes one change, not a hundred. */
+    private fun scheduleRebatch(delayMs: Long = 300) {
+        val due = System.currentTimeMillis() + delayMs
+        // One already set to run sooner covers this change too.
+        if (rebatchJob?.isActive == true && rebatchDue <= due) return
+        rebatchJob?.cancel()
+        rebatchDue = due
+        rebatchJob = scope.launch(serial) { delay(delayMs); rebatch() }
+    }
+    private var rebatchDue = 0L
+
+    /**
+     * Bring the marketStats subscriptions in line with [refs]: per provider, batches of up to
+     * [STATS_BATCH] symbols. Batches whose symbols are all still wanted and that are full stay as
+     * they are; the rest are dropped and their symbols, with any new ones, go out in fresh batches.
+     * Stream thread.
+     */
+    private fun rebatch() {
+        rebatchJob?.cancel()
+        val socket = ws?.takeIf { _live.value } ?: return
+        val want = refs.keys.filter { it.channel == "marketStats" && it !in rejected }
+            .groupBy({ it.provider }, { it.coin }).mapValues { it.value.toSortedSet() }
+        val byProvider = statsBatches.entries.groupBy({ it.value.first }, { it.key to it.value.second })
+        for (provider in want.keys + byProvider.keys) {
+            val wanted = want[provider].orEmpty()
+            val batches = byProvider[provider].orEmpty()
+            val covered = batches.flatMap { it.second }.toSet()
+            if (covered == wanted) continue
+            val pending = wanted.toMutableSet()
+            // Kept: full batches with nothing released. New symbols then don't reshuffle the rest.
+            val keep = batches.filter { (_, coins) -> coins.size >= STATS_BATCH && wanted.containsAll(coins) }
+            keep.forEach { pending -= it.second.toSet() }
+            for ((id, _) in batches) if (keep.none { it.first == id }) {
+                statsBatches.remove(id)
+                drainAwaitOk.remove(id); drainAwaitEnd.remove(id)
+                socket.send("""{"op":"unsub","id":$id}""")
+            }
+            for (chunk in pending.sorted().chunked(STATS_BATCH)) {
+                val id = nextId++
+                statsBatches[id] = provider to chunk
+                if (draining != null && drainJob?.isActive == true) drainAwaitOk += id
+                socket.send(buildJsonObject {
+                    put("op", "sub"); put("id", id); put("channel", "marketStats")
+                    put("payload", buildJsonObject {
+                        put("symbols", buildJsonArray { chunk.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+                        put("providers", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(provider)) })
+                    })
+                }.toString())
+            }
+        }
+    }
+
+    /** Tell the user once per reason that a subscription was refused (Repo shows it as a message). */
+    private fun notice(why: String, what: String) {
+        if (!noticed.add(why)) return
+        _notices.tryEmit("Market data: $what refused ($why)")
+    }
+
+    /** An `end` frame: resubscribe after 2 s, doubling while they keep coming, up to 60 s. */
+    private fun endBackoff(key: String): Long {
+        val now = System.currentTimeMillis()
+        if (now - (endAt[key] ?: 0L) > 120_000) endCount.remove(key)
+        val n = endCount[key] ?: 0
+        endCount[key] = n + 1; endAt[key] = now
+        return minOf(60_000L, 2_000L shl minOf(n, 5)) + Random.nextLong(0, 500)
     }
 
     /**
@@ -654,6 +884,8 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
                     landed = true
                     break
                 }
+                // The provider itself failed it (or the app paused): asking again now changes nothing.
+                if (System.currentTimeMillis() < (providerFailedUntil[key] ?: 0L) || paused) break
                 delay(1_000L * (attempt + 1))
             }
             withContext(serial) {
@@ -662,7 +894,7 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
                 val now = System.currentTimeMillis()
                 // Still behind after a fresh load: the market is quiet or shut, so look again much later.
                 val l = candlesBuf[key]?.lastEntry()?.value
-                auditAt[key] = now + if (ms != null && (l == null || behind(l, ms, now))) 300_000 else 60_000
+                auditAt[key] = maxOf(providerFailedUntil[key] ?: 0L, now + if (ms != null && (l == null || behind(l, ms, now))) 300_000 else 60_000)
             }
         }
     }
@@ -704,6 +936,8 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
             val ms = intervalMs(iv) ?: continue
             val key = candleKey(sub.provider, sub.coin, iv)
             if (historyJobs[key]?.isActive == true || now < (auditAt[key] ?: 0)) continue
+            // A provider that failed this series isn't "behind": it is left alone until the mark runs out.
+            if (now < (providerFailedUntil[key] ?: 0L)) continue
             val last = candlesBuf[key]?.lastEntry()?.value
             val mark = venueBuf[sub.feed] ?: marksBuf[sub.feed]
             val drift = last != null && mark != null && mark > 0 && last.openTime + ms > now && abs(last.c / mark - 1) > 0.005
@@ -737,20 +971,51 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
                 oneShots.remove(id)?.complete(f["result"])
             }
             "end" -> {
-                val sub = idToSub.remove(f.long("id")?.toInt() ?: return) ?: return
+                val id = f.long("id")?.toInt() ?: return
+                drainEnded(id)
+                // A stats batch ended: drop it and let the re-batch send its symbols again, after the backoff.
+                statsBatches.remove(id)?.let { (provider, _) ->
+                    scheduleRebatch(endBackoff("marketStats|$provider"))
+                    return
+                }
+                val sub = idToSub.remove(id) ?: return
                 activeIds.remove(sub)
-                if (refs.containsKey(sub)) send(sub)
+                // Resubscribed after a backoff (2 s, doubling while it keeps ending, 60 s at most), not in a tight loop.
+                val wait = endBackoff("${sub.channel}|${sub.feed}|${sub.interval ?: ""}")
+                val myGen = gen
+                scope.launch(serial) {
+                    delay(wait)
+                    if (myGen == gen && _live.value && refs.containsKey(sub) && sub !in activeIds) send(sub)
+                }
             }
+            "sub_ok" -> {
+                val id = f.long("id")?.toInt() ?: return
+                if (drainAwaitOk.remove(id)) {
+                    // Only subscriptions that announce a snapshot boundary are waited for.
+                    val boundary = f["snapshotBoundary"]
+                    val has = boundary != null && boundary !is JsonNull && (boundary as? kotlinx.serialization.json.JsonPrimitive)?.content != "false"
+                    if (has) drainAwaitEnd += id
+                    maybeCloseDraining()
+                }
+            }
+            "snapshot_end" -> f.long("id")?.toInt()?.let { drainEnded(it) }
             // Server is replacing this socket: open the replacement first, then let this one go.
             "draining" -> if (draining == null) { Log.i(TAG, "server draining, opening a replacement"); connect(keepOld = true) }
             "sub_err" -> {
                 // A rejected filter or a full connection (256 subs, 64 leases): don't re-send it on every
                 // stale check. It is tried again after a release or on the next connection.
-                val sub = f.long("id")?.toInt()?.let { idToSub.remove(it) }
+                val id = f.long("id")?.toInt()
+                id?.let { drainEnded(it) }
+                val sub = id?.let { idToSub.remove(it) }
                 val err = f.obj("error")
                 val why = err?.str("reason") ?: err?.str("code") ?: err?.str("message") ?: "rejected"
                 if (sub != null) { activeIds.remove(sub); rejected[sub] = why }
-                Log.w(TAG, "subscription refused ${sub?.channel ?: ""} ${sub?.feed ?: ""}: $why")
+                // A refused stats batch: its symbols are held back like a single refused subscription.
+                val batch = id?.let { statsBatches.remove(it) }
+                batch?.let { (provider, coins) -> coins.forEach { rejected[Sub("marketStats", provider, it)] = why } }
+                val what = sub?.let { "${it.channel} ${it.feed}" } ?: batch?.let { "marketStats ${it.first} (${it.second.size} markets)" } ?: "a subscription"
+                Log.w(TAG, "subscription refused $what: $why")
+                notice(why, what)
             }
             "err" -> historyRefused(f, text)
         }
@@ -810,6 +1075,25 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
                     nextFundingTime = d("nextFundingTime", old.nextFundingTime?.toDouble())?.toLong(),
                     openInterestUsd = d("openInterestUsd", old.openInterestUsd),
                     dayNtlVlm = d("dayNtlVlm", old.dayNtlVlm),
+                    fundingHourly = d("fundingHourly", old.fundingHourly),
+                    fundingSnapshot = when (val fs = e["fundingSnapshot"]) {
+                        null -> old.fundingSnapshot
+                        is JsonObject -> {
+                            // A patch of the snapshot follows the same rules: omitted keeps, null clears.
+                            val o = old.fundingSnapshot ?: Stats.FundingSnapshot()
+                            fun sd(k: String, prev: Double?) = if (!fs.containsKey(k)) prev else if (fs[k] is JsonNull) null else fs.dbl(k)
+                            fun sl(k: String, prev: Long?) = if (!fs.containsKey(k)) prev else if (fs[k] is JsonNull) null else fs.long(k)
+                            Stats.FundingSnapshot(
+                                fundingRate = sd("fundingRate", o.fundingRate),
+                                fundingPrice = sd("fundingPrice", o.fundingPrice),
+                                fundingIntervalHours = sd("fundingIntervalHours", o.fundingIntervalHours),
+                                nextFundingTime = sl("nextFundingTime", o.nextFundingTime),
+                                observedAt = sl("observedAt", o.observedAt),
+                                fundingPriceKind = if (!fs.containsKey("fundingPriceKind")) o.fundingPriceKind else fs.str("fundingPriceKind"),
+                            )
+                        }
+                        else -> null
+                    },
                 )
                 statsBuf[key] = s
                 dirty += "stats"

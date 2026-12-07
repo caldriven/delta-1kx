@@ -93,12 +93,13 @@ fun Watchlist(repo: Repo, selectedId: String?, onSelect: (String) -> Unit, modif
         subs.forEach { repo.market.acquire(it) }
         onDispose { subs.forEach { repo.market.release(it) } }
     }
-    // 1h and 4h change come from candles; Repo throttles these to every 2 and 5 minutes.
+    // 1h and 4h change both come from one hourly-candle fetch per market; Repo asks again every 15 minutes
+    // per market and recomputes from the bars in hand (and the live price) on every other pass.
     LaunchedEffect(markets.size) {
         if (markets.isEmpty()) return@LaunchedEffect
         repo.loadOverviewExtras()
-        // Not while the window is minimised: nobody is looking, and it's a hundred-odd requests a round.
-        while (true) { if (repo.visible.value) { repo.load1h(); repo.load4h() }; delay(60_000) }
+        // Not while the window is minimised or the feed is paused: nobody is looking, and it's a hundred-odd requests a round.
+        while (true) { if (repo.visible.value && !repo.market.isPaused) repo.load1h(); delay(60_000) }
     }
     // Re-sort every few seconds, not on every tick, so rows don't jump about under the mouse.
     var tick by remember { mutableStateOf(0) }
@@ -384,10 +385,22 @@ private fun FillsTable(repo: Repo) {
     // Click a row for every field of the fill and its order.
     var detail by remember { mutableStateOf<Fill?>(null) }
     detail?.let { d -> FillDetailDialog(repo, d) { detail = null } }
-    LaunchedEffect(Unit) { repo.tradeEvents.collect { if (it.ok == true) bump++ } }
     LaunchedEffect(trade, bump) {
         val id = trade ?: return@LaunchedEffect
         fills = runCatching { repo.fills(id, maxPages = 1) }.getOrElse { emptyList() }
+        // New fills come in on the account stream and go on top as they are; one that doesn't read as a
+        // fill reloads the page, at most once per 30 s (each reload is a GET against the key's budget).
+        var loadedAt = System.currentTimeMillis()
+        repo.account.fills.collect { j ->
+            val f = repo.fillOf(j)
+            if (f != null) {
+                val cur = fills
+                if (f.accountId == id && cur != null && cur.none { it.id == f.id }) fills = (listOf(f) + cur).take(100)
+            } else if (System.currentTimeMillis() - loadedAt > 30_000) {
+                loadedAt = System.currentTimeMillis()
+                runCatching { repo.fills(id, maxPages = 1) }.onSuccess { fills = it }
+            }
+        }
     }
     Text(
         "Last 100 fills on " + (accounts[trade]?.let(::accountName) ?: "the trading account"),

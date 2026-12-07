@@ -13,6 +13,7 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -28,9 +29,15 @@ import kotlin.random.Random
 private const val TAG = "AccountStream"
 private const val LIVE_STREAM = "wss://account-stream.myfundedperpetuals.com/v1/stream"
 private const val SANDBOX_STREAM = "wss://account-stream.myfundedperpetuals.com/v1/sandbox/stream"
-private const val PING_MS = 3_000L
-private const val SILENCE_MS = 8_000L
+// MFP heartbeats every 15 s and drops a client silent for 45 s: ping well inside that, give up after 30 s.
+private const val PING_MS = 10_000L
+private const val SILENCE_MS = 30_000L
 private const val PROBE_MS = 2_500L
+/** Pages of GET /v1/fills (100 each) read back when catching up fills missed while disconnected. */
+private const val CATCHUP_PAGES = 3
+
+/** A position MFP closed, with its close_reason ("liquidation", ...); [replay] when resent after a reconnect. */
+data class PositionClosed(val position: Position, val reason: String?, val replay: Boolean)
 
 data class AccountState(
     val account: Account,
@@ -46,15 +53,43 @@ enum class Conn { Off, Connecting, Live, Reconnecting, AuthFailed }
  * stream id, last seq and last time so a reconnect resumes without a gap.
  * All state changes run on a single-threaded dispatcher.
  */
-class AccountStream(private val http: OkHttpClient, private val scope: CoroutineScope) {
+class AccountStream(
+    private val http: OkHttpClient,
+    private val scope: CoroutineScope,
+    /** Where the last processed fill id per account is kept across restarts (null: catch-up off). */
+    private val prefs: Prefs? = null,
+    /** GET /v1/fills, newest first: (key, accountId, cursor) -> page. Used to catch up missed fills. */
+    private val fillPage: (suspend (key: String, accountId: String, cursor: String?) -> FillPage)? = null,
+) {
     private val serial = Dispatchers.IO.limitedParallelism(1)
 
     private val _accounts = MutableStateFlow<Map<String, AccountState>>(emptyMap())
     val accounts = _accounts.asStateFlow()
     private val _conn = MutableStateFlow(Conn.Off)
     val conn = _conn.asStateFlow()
-    private val _fills = MutableSharedFlow<JsonObject>(extraBufferCapacity = 64)
+    /**
+     * Fills in GET /v1/fills shape. Ones resent after a reconnect carry "_replay": true, ones read back
+     * from REST after a gap "_catchup": true: both happened while away and must not alert as new.
+     */
+    private val _fills = MutableSharedFlow<JsonObject>(extraBufferCapacity = 256)
     val fills = _fills.asSharedFlow()
+
+    /** Positions MFP closed, with the reason (a liquidation alerts from here too). */
+    private val _closed = MutableSharedFlow<PositionClosed>(extraBufferCapacity = 16)
+    val positionClosed = _closed.asSharedFlow()
+
+    /** Last raw account JSON per account: partial `account` events merge over it instead of wiping fields. */
+    private val rawAccounts = HashMap<String, JsonObject>()
+    /** Last fill id processed per account (persisted), and latest_fill ids seen in this connection's snapshots. */
+    private val lastFillIds: MutableMap<String, String> = HashMap(prefs?.lastFillIds ?: emptyMap())
+    private val snapLatest = HashMap<String, String>()
+    private val catchingUp = HashSet<String>()
+    /** This connection asked to resume with since=, so MFP replays what was missed (and says if it could). */
+    private var connHadSince = false
+    /** Code of an error frame on this connection, shown if the server then closes it. */
+    private var lastErrorCode: String? = null
+    /** Until when a server Retry-After holds reconnects back. */
+    private var holdUntil = 0L
 
     private var key: String? = null
     private var ws: WebSocket? = null
@@ -96,7 +131,7 @@ class AccountStream(private val http: OkHttpClient, private val scope: Coroutine
     private val _notices = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val notices = _notices.asSharedFlow()
 
-    // Ping every 3s; no frame for 8s (or 2.5s after a probe) means the socket is dead.
+    // Ping every 10s; no frame for 30s (or 2.5s after a probe) means the socket is dead.
     init {
         scope.launch(serial) {
             while (isActive) {
@@ -127,7 +162,11 @@ class AccountStream(private val http: OkHttpClient, private val scope: Coroutine
     }
 
     /** Drop the socket and reconnect with the resume cursor (network switched). */
-    fun reconnect() = scope.launch(serial) { if (key != null && _conn.value != Conn.AuthFailed) { attempt = 0; reconnectNow() } }
+    fun reconnect() = scope.launch(serial) {
+        // A server Retry-After still running: asking again early only extends it.
+        if (reconnectJob?.isActive == true && System.currentTimeMillis() < holdUntil) return@launch
+        if (key != null && _conn.value != Conn.AuthFailed) { attempt = 0; reconnectNow() }
+    }
 
     /**
      * Drop the resume cursor and take a fresh snapshot of every account (manual refresh,
@@ -146,6 +185,7 @@ class AccountStream(private val http: OkHttpClient, private val scope: Coroutine
             key = apiKey
             streamId = null; lastSeq = 0; lastTime = 0
             _accounts.value = emptyMap()
+            rawAccounts.clear()
         }
         reconnectNow()
     }
@@ -158,6 +198,7 @@ class AccountStream(private val http: OkHttpClient, private val scope: Coroutine
         _upstream.value = true
         _conn.value = Conn.Off
         _accounts.value = emptyMap()
+        rawAccounts.clear()
     }
 
     /**
@@ -176,6 +217,9 @@ class AccountStream(private val http: OkHttpClient, private val scope: Coroutine
     /** Called when the app returns to the foreground; [fresh] forces a new socket (been away a while). */
     fun resume(fresh: Boolean = false, keepHealthy: Boolean = false) = scope.launch(serial) {
         if (key == null || _conn.value == Conn.AuthFailed) return@launch
+        // A reconnect is already scheduled: leave it, unless back after a long absence and it is only our own
+        // backoff (a server Retry-After is always waited out).
+        if (reconnectJob?.isActive == true && (!fresh || System.currentTimeMillis() < holdUntil)) return@launch
         val healthy = ws != null && _conn.value == Conn.Live && System.currentTimeMillis() - lastFrameAt <= SILENCE_MS
         if ((fresh && !(keepHealthy && healthy)) || !healthy && (ws == null || System.currentTimeMillis() - lastFrameAt > SILENCE_MS)) {
             attempt = 0
@@ -195,6 +239,9 @@ class AccountStream(private val http: OkHttpClient, private val scope: Coroutine
         val myGen = gen
         val base = if (k.startsWith("fp_test_")) SANDBOX_STREAM else LIVE_STREAM
         val url = streamId?.let { "$base?resume=$it&last_seq=$lastSeq&since=$lastTime" } ?: base
+        connHadSince = streamId != null
+        snapLatest.clear()
+        lastErrorCode = null
         _conn.value = if (_accounts.value.isEmpty()) Conn.Connecting else Conn.Reconnecting
         lastFrameAt = System.currentTimeMillis()
         val req = Request.Builder().url(url).header("Authorization", "Bearer $k").build()
@@ -235,10 +282,12 @@ class AccountStream(private val http: OkHttpClient, private val scope: Coroutine
         // None of these heal by retrying the same key.
         if (closeCode == 4001 || status == 401 || status == 403) {
             _conn.value = Conn.AuthFailed
+            // The close reason, and the code of an error frame that came just before the close.
+            val why = listOfNotNull(reason?.ifBlank { null }, lastErrorCode).distinct().joinToString(", ").ifBlank { null }
             _notices.tryEmit(when {
-                reason == "sandbox_access_expired" -> "Sandbox access expired: it needs a challenge purchase in the last 90 days"
-                key?.startsWith("fp_test_") == true -> "Account stream refused the sandbox key${reason?.let { " ($it)" } ?: ""}"
-                else -> "Account stream refused the API key${reason?.let { " ($it)" } ?: ""}: check it in Settings"
+                why?.contains("sandbox_access_expired") == true -> "Sandbox access expired: it needs a challenge purchase in the last 90 days"
+                key?.startsWith("fp_test_") == true -> "Account stream refused the sandbox key${why?.let { " ($it)" } ?: ""}"
+                else -> "Account stream refused the API key${why?.let { " ($it)" } ?: ""}: check it in Settings"
             })
             return
         }
@@ -249,6 +298,7 @@ class AccountStream(private val http: OkHttpClient, private val scope: Coroutine
         val base = minOf(30_000L, 500L shl minOf(attempt, 6))
         // 429/503 name a wait; add jitter so a restart doesn't bring every client back at once.
         val backoff = (retryAfter ?: base) + Random.nextLong(0, 1_000)
+        holdUntil = if (retryAfter != null) System.currentTimeMillis() + backoff else 0L
         attempt++
         _conn.value = Conn.Reconnecting
         reconnectJob = scope.launch(serial) {
@@ -272,11 +322,23 @@ class AccountStream(private val http: OkHttpClient, private val scope: Coroutine
                 _conn.value = Conn.Live
             }
             "snapshot" -> applySnapshot(f)
-            "snapshot_end" -> building?.let { _accounts.value = it.toMap(); building = null }
+            "snapshot_end" -> {
+                building?.let { _accounts.value = it.toMap(); building = null }
+                // Fills missed while away: MFP says whether its replay covered them all.
+                val replay = f.obj("replay")
+                val complete = (replay?.get("complete") as? JsonPrimitive)?.booleanOrNull
+                val incomplete = (f.arr("incomplete_accounts") + (replay?.arr("incomplete_accounts") ?: emptyList()))
+                    .mapNotNull { (it as? JsonPrimitive)?.contentOrNull ?: (it as? JsonObject)?.str("account_id") }.toSet()
+                for ((acc, latest) in snapLatest) checkLatest(acc, latest, !connHadSince || complete != true || acc in incomplete)
+                snapLatest.clear()
+            }
             "pong" -> _rtt.value = (frameAt - pingSentAt).coerceAtLeast(0)
             "heartbeat" -> _upstream.value = f["upstream_connected"]?.jsonPrimitive?.booleanOrNull ?: true
             "reconnect" -> reconnectNow()
-            "error" -> Log.w(TAG, "error frame: $text")
+            "error" -> {
+                Log.w(TAG, "error frame: $text")
+                lastErrorCode = f.str("code") ?: f.obj("error")?.str("code") ?: lastErrorCode
+            }
             "notice" -> {
                 Log.w(TAG, "notice: $text")
                 if (f.str("code") == "accounts_truncated")
@@ -287,7 +349,12 @@ class AccountStream(private val http: OkHttpClient, private val scope: Coroutine
                 val id = f.str("alert_id") ?: a.str("alert_id") ?: a.str("id")
                 val fire = f.str("fire_id") ?: id?.let { "$it|${a.str("triggered_at") ?: f.str("time")}" }
                 // Nothing to dedupe on: pass it on rather than risk dropping every later one.
-                if (fire == null || seenAlerts.put(fire, Unit) == null) _priceAlerts.tryEmit(a)
+                if (fire == null || seenAlerts.put(fire, Unit) == null) _priceAlerts.tryEmit(
+                    // Resent after a reconnect: it fired while away, so it shows quietly with its own time.
+                    if (f.flag("replay")) JsonObject(a + ("_replay" to JsonPrimitive(true)) +
+                        (if (a.str("triggered_at") == null) f["time"]?.let { mapOf("triggered_at" to it) } ?: emptyMap() else emptyMap()))
+                    else a
+                )
             }
             "order" -> mutate(f) { s ->
                 val o = f.obj("order")?.let { decode<Order>(it) } ?: return@mutate s
@@ -297,26 +364,49 @@ class AccountStream(private val http: OkHttpClient, private val scope: Coroutine
                 if (f.str("event") in TERMINAL || o.status in TERMINAL) s.copy(orders = kept - o.id)
                 else s.copy(orders = kept + (o.id to o))
             }
-            "position" -> mutate(f) { s ->
-                val p = f.obj("position")?.let { decode<Position>(it) } ?: return@mutate s
-                if (f.str("event") == "closed") s.copy(positions = s.positions - p.id)
-                else s.copy(positions = s.positions + (p.id to p))
+            "position" -> {
+                val pj = f.obj("position") ?: return
+                val p = decode<Position>(pj) ?: return
+                mutate(f) { s ->
+                    if (f.str("event") == "closed") s.copy(positions = s.positions - p.id)
+                    else s.copy(positions = s.positions + (p.id to p))
+                }
+                if (f.str("event") == "closed") _closed.tryEmit(PositionClosed(
+                    p.copy(accountId = p.accountId.ifBlank { f.str("account_id") ?: "" }),
+                    f.str("close_reason") ?: pj.str("close_reason"),
+                    f.flag("replay"),
+                ))
             }
             "account" -> {
                 val id = f.str("account_id") ?: return
                 if (f.str("event") == "removed") {
+                    rawAccounts.remove(id)
                     target().remove(id); publish()
                 } else mutate(f) { s ->
-                    val a = f.obj("account")?.let { decode<Account>(it) } ?: return@mutate s
+                    val ev = f.obj("account")
+                    val locked = (f["locked_out"] as? JsonPrimitive)?.booleanOrNull ?: (ev?.get("locked_out") as? JsonPrimitive)?.booleanOrNull
+                    if (ev == null) return@mutate s.copy(lockedOut = locked ?: s.lockedOut)
+                    // An event may carry only what changed: merge it over the last full picture, or a decode
+                    // would reset everything it leaves out (margin, balance, name, stage) to defaults.
+                    val base = rawAccounts[id] ?: runCatching { restJson.encodeToJsonElement(Account.serializer(), s.account).jsonObject }.getOrNull()
+                    val merged = mergeJson(base, ev)
+                    val a = decode<Account>(merged) ?: return@mutate s
+                    rawAccounts[id] = merged
                     s.copy(
                         account = a.copy(risk = keepFloors(a.risk, s.account.risk)),
-                        lockedOut = f.obj("account")?.get("locked_out")?.jsonPrimitive?.booleanOrNull ?: s.lockedOut,
+                        lockedOut = locked ?: s.lockedOut,
                     )
                 }
             }
             "fill" -> f.obj("fill")?.let { raw ->
                 val id = raw.str("id")
-                if (id == null || seenFills.put(id, Unit) == null) _fills.tryEmit(restShaped(raw, f))
+                if (id == null || seenFills.put(id, Unit) == null) {
+                    val shaped = restShaped(raw, f)
+                    // Resent after a reconnect: it happened while away and must not alert as new.
+                    _fills.tryEmit(if (f.flag("replay") || raw.flag("replay")) JsonObject(shaped + ("_replay" to JsonPrimitive(true))) else shaped)
+                }
+                val acc = raw.str("account_id") ?: f.str("account_id")
+                if (id != null && acc != null) rememberFill(acc, id)
             }
         }
     }
@@ -329,19 +419,116 @@ class AccountStream(private val http: OkHttpClient, private val scope: Coroutine
      */
     private fun restShaped(fill: JsonObject, frame: JsonObject): JsonObject {
         val accountId = fill.str("account_id") ?: frame.str("account_id")
-        val order = fill.str("order_id")?.let { id -> accountId?.let { _accounts.value[it]?.orders?.get(id) } }
+        val state = accountId?.let { _accounts.value[it] }
+        val order = fill.str("order_id")?.let { id -> state?.orders?.get(id) }
+        val marketId = fill.str("market_id") ?: order?.marketId?.ifBlank { null }
         val add = LinkedHashMap<String, JsonElement>()
         fun put(k: String, v: JsonElement?) { if (v != null && k !in fill) add[k] = v }
-        fun s(v: String?) = v?.let { kotlinx.serialization.json.JsonPrimitive(it) }
+        fun s(v: String?) = v?.let { JsonPrimitive(it) }
         put("account_id", s(accountId))
         put("fill_price", fill["price"])
         put("type", fill["order_type"] ?: s(order?.type))
-        put("settled_at", fill["time"] ?: frame["time"])
-        put("requested_at", fill["time"] ?: frame["time"])
-        put("provider", s(fill.str("market_id")?.substringBefore('|', "")?.ifBlank { null }))
-        // Not on the stream: the order if it is still known, else a fill that banked PnL reduced a position.
-        put("reduce_only", kotlinx.serialization.json.JsonPrimitive(order?.reduceOnly ?: ((fill.dbl("realized_pnl") ?: 0.0) != 0.0)))
+        // Epoch ms whatever the stream sent (ISO text, seconds): the Fill model reads a number.
+        val at = epochMsOf(fill["settled_at"]) ?: epochMsOf(fill["time"]) ?: epochMsOf(frame["time"])
+        at?.let { add["settled_at"] = JsonPrimitive(it) }
+        (epochMsOf(fill["requested_at"]) ?: at)?.let { add["requested_at"] = JsonPrimitive(it) }
+        // The venue: from the open position in that market (this account first, then any), else the market id's prefix.
+        fun providerIn(st: AccountState?) = st?.positions?.values?.firstOrNull { it.marketId == marketId }?.provider?.ifBlank { null }
+        val provider = marketId?.let { providerIn(state) ?: _accounts.value.values.firstNotNullOfOrNull(::providerIn) }
+            ?: marketId?.substringBefore('|', "")?.ifBlank { null }
+        put("provider", s(provider))
+        // Not on the stream as such: the position it left behind says, else the order if still known,
+        // else a fill that banked PnL reduced a position.
+        put("reduce_only", JsonPrimitive(reducedBy(fill) ?: order?.reduceOnly ?: ((fill.dbl("realized_pnl") ?: 0.0) != 0.0)))
         return if (add.isEmpty()) fill else JsonObject(fill + add)
+    }
+
+    /**
+     * Whether a fill moved its position toward flat, from position_side_after / position_size_after:
+     * flat afterwards, or a sell that leaves a long (a buy that leaves a short) still open. A fill on the
+     * position's own side added to it, or flipped it (closed one side and opened the other, which no
+     * reduce-only order can do): false. Null when the fill doesn't say.
+     */
+    private fun reducedBy(fill: JsonObject): Boolean? {
+        val after = fill.dbl("position_size_after")
+        val sideAfter = fill.str("position_side_after")?.lowercase()
+        if (after == null && sideAfter == null) return null
+        if (after != null && kotlin.math.abs(after) < 1e-12) return true
+        if (sideAfter == "flat" || sideAfter == "none" || sideAfter == "") return true
+        val buy = when (fill.str("side")?.lowercase()) { "buy", "long", "bid" -> true; "sell", "short", "ask" -> false; else -> return null }
+        return when (sideAfter) {
+            "long" -> !buy
+            "short" -> buy
+            else -> null
+        }
+    }
+
+    /** A frame or object marked "replay": true (resent after a reconnect). */
+    private fun JsonObject.flag(k: String) = (this[k] as? JsonPrimitive)?.booleanOrNull == true
+
+    /** [new] over [old], nested objects merged the same way; a key [new] sets (even to null) wins. */
+    private fun mergeJson(old: JsonObject?, new: JsonObject): JsonObject {
+        if (old == null) return new
+        val out = LinkedHashMap<String, JsonElement>(old)
+        for ((k, v) in new) {
+            val o = out[k]
+            out[k] = if (o is JsonObject && v is JsonObject) mergeJson(o, v) else v
+        }
+        return JsonObject(out)
+    }
+
+    /** Record [fillId] as the last fill processed on [accountId], here and across restarts. */
+    private fun rememberFill(accountId: String, fillId: String) {
+        if (lastFillIds[accountId] == fillId) return
+        lastFillIds[accountId] = fillId
+        prefs?.lastFillIds = lastFillIds.toMap()
+    }
+
+    /**
+     * A snapshot named [latest] as the account's newest fill. First time ever: just remember it (no
+     * history alerts). Otherwise, when it moved on and the replay did not cover the gap ([need]), read the
+     * missed fills back from REST.
+     */
+    private fun checkLatest(accountId: String, latest: String, need: Boolean) {
+        val stored = lastFillIds[accountId]
+        when {
+            stored == null -> rememberFill(accountId, latest)
+            stored == latest -> {}
+            need -> catchUp(accountId, stored, latest)
+        }
+    }
+
+    /** Page GET /v1/fills newest first down to [stop] (at most [CATCHUP_PAGES] pages) and pass them on as catch-up. */
+    private fun catchUp(accountId: String, stop: String, latest: String) {
+        val pager = fillPage ?: return
+        val k = key ?: return
+        if (!catchingUp.add(accountId)) return
+        scope.launch {
+            val got = ArrayList<Fill>()
+            val ok = runCatching {
+                var cursor: String? = null
+                for (i in 0 until CATCHUP_PAGES) {
+                    val page = pager(k, accountId, cursor)
+                    val at = page.data.indexOfFirst { it.id == stop }
+                    got += if (at >= 0) page.data.subList(0, at) else page.data
+                    cursor = page.nextCursor
+                    if (at >= 0 || !page.hasMore || cursor == null) break
+                }
+            }.onFailure { Log.w(TAG, "fill catch-up for $accountId: ${it.message}") }.isSuccess
+            scope.launch(serial) {
+                catchingUp -= accountId
+                if (key != k) return@launch
+                // Oldest first, as they happened; anything the stream already passed on is skipped.
+                for (fl in got.asReversed()) {
+                    if (seenFills.put(fl.id, Unit) != null) continue
+                    val o = runCatching { restJson.encodeToJsonElement(Fill.serializer(), fl).jsonObject }.getOrNull() ?: continue
+                    _fills.tryEmit(JsonObject(o + ("_catchup" to JsonPrimitive(true))))
+                }
+                if (got.isNotEmpty()) Log.i(TAG, "caught up ${got.size} missed fills on $accountId")
+                // Only if no newer live fill moved the marker meanwhile; a failed read keeps it for next time.
+                if (ok && lastFillIds[accountId] == stop) rememberFill(accountId, latest)
+            }
+        }
     }
 
     private fun applySnapshot(frame: JsonObject) {
@@ -353,14 +540,22 @@ class AccountStream(private val http: OkHttpClient, private val scope: Coroutine
         val positions = list("positions", "open_positions").mapNotNull { decode<Position>(it.jsonObject) }.associateBy { it.id }
         val orders = list("orders", "working_orders").mapNotNull { decode<Order>(it.jsonObject) }.associateBy { it.id }
         changedAt[acc.id] = System.currentTimeMillis()
+        // A snapshot is the full picture: later account events merge over this.
+        rawAccounts[acc.id] = aJson
         target()[acc.id] = AccountState(
             // Snapshots don't carry the REST floors; keep the last ones we had.
             account = acc.copy(risk = keepFloors(acc.risk, _accounts.value[acc.id]?.account?.risk)),
             positions = positions,
             orders = orders,
-            lockedOut = aJson["locked_out"]?.jsonPrimitive?.booleanOrNull ?: false,
+            lockedOut = listOf(aJson["locked_out"], f["locked_out"], frame["locked_out"])
+                .firstNotNullOfOrNull { (it as? JsonPrimitive)?.booleanOrNull } ?: false,
         )
         publish()
+        // The account's newest fill: checked against the last one processed once snapshot_end says
+        // whether the replay covered the gap; a lone snapshot (account added, resync) is checked now.
+        (f.obj("latest_fill") ?: frame.obj("latest_fill") ?: aJson.obj("latest_fill"))?.str("id")?.let { latest ->
+            if (building != null) snapLatest[acc.id] = latest else checkLatest(acc.id, latest, true)
+        }
     }
 
     /** When the stream last changed each account, so an older REST cross-check doesn't undo it. */
@@ -439,6 +634,22 @@ internal fun JsonObject.long(k: String) = (this[k] as? kotlinx.serialization.jso
 internal fun JsonObject.dbl(k: String) = (this[k] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull?.toDoubleOrNull()
 internal fun JsonObject.obj(k: String) = this[k] as? JsonObject
 internal fun JsonObject.arr(k: String): List<JsonElement> = (this[k] as? JsonArray) ?: emptyList()
+
+/** A time as MFP may send it (epoch ms, seconds or micros, or ISO-8601 text) in epoch ms; null if unreadable. */
+fun epochMsOf(e: JsonElement?): Long? {
+    val p = e as? JsonPrimitive ?: return null
+    if (p is kotlinx.serialization.json.JsonNull) return null
+    p.content.toDoubleOrNull()?.let { v ->
+        return when {
+            v <= 0 -> null
+            v < 1e11 -> (v * 1000).toLong()
+            v > 1e14 -> (v / 1000).toLong()
+            else -> v.toLong()
+        }
+    }
+    return runCatching { java.time.Instant.parse(p.content).toEpochMilli() }.getOrNull()
+        ?: runCatching { java.time.OffsetDateTime.parse(p.content).toInstant().toEpochMilli() }.getOrNull()
+}
 
 /** Newer risk block, with floors and rules filled from the older one where the newer has none. */
 private fun keepFloors(new: AccountRisk?, old: AccountRisk?): AccountRisk? {
