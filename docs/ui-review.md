@@ -1,7 +1,7 @@
 # UI / UX review — on hold
 
 Reviewed 2026-12-05 on the phone (build `0.2-3833ee0+dirty`) plus a read of the UI code.
-Batch 1 (items 1–5, 8) was done on 2026-12-07; it compiles but has not been checked on the phone. Item 9 is open (see its note). Tick items off as they are done or dropped.
+Batch 1 (items 1–5, 8) was done on 2026-12-07; it compiles but has not been checked on the phone. Item 9 followed the same day. Tick items off as they are done or dropped.
 
 Screenshots are in `docs/ui-review/` (kept out of git: they show account balances and the key's last digits).
 Code paths are under `app/src/main/java/com/alex/mfppro/ui/` unless noted.
@@ -72,7 +72,7 @@ files. Items 6, 7, 10, 11 change trading behaviour and need a decision each.
 - [ ] Screenshots: header "ETHFI" in `ui-review/04-trade-chart.png`; "ETHFIUSDT" on the card in `ui-review/01-dashboard.png`
   and in `ui-review/07-journal.png`.
 - Suggestion: use `ticker(symbol, provider)` on position cards and Journal rows too.
-- [ ] Not done, needs a decision: the cards and the Journal already use `ticker()`, and that is what adds "USDT". The header and the market list show the bare symbol. Pick one: bare symbol everywhere, or the venue ticker everywhere.
+- [x] Done the other way round: the cards and the Journal already used `ticker()`, and that was what added "USDT". `ticker()` now gives the bare symbol, so cards, Journal, dialogs, alerts, widgets and the Windows app all match the header and the market list.
 
 ---
 

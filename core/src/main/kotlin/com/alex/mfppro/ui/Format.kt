@@ -84,9 +84,12 @@ fun fmtCountdown(ms: Long): String {
     return String.format(Locale.US, "%02d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
 }
 
-/** Display ticker: "BNBUSDT" for USDT perps, the plain symbol for indices, commodities and FX. */
+/**
+ * Display name of a market, the same on every screen: the bare symbol ("BNB", not "BNBUSDT"), as the
+ * market list and the Trade header show it. The venue is shown by its tag or logo, not by a suffix.
+ */
 fun ticker(symbol: String, provider: String): String =
-    if (provider in setOf("binance", "bybit", "okx") && !symbol.endsWith("USDT")) symbol + "USDT" else symbol
+    if (provider in setOf("binance", "bybit", "okx") && symbol.length > 4 && symbol.endsWith("USDT")) symbol.removeSuffix("USDT") else symbol
 
 /** Decimals of the market's tick (0.001 -> 3); 6 when the market has none. */
 fun tickDecimals(m: Market): Int =
