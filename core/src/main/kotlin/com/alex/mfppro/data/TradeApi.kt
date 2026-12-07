@@ -56,6 +56,9 @@ class TradeApi(private val http: OkHttpClient) {
             call(key, "GET", "/v1/markets/${enc(marketId)}/quote?side=$side&size=$size"),
         ).data
 
+    /** A GET's whole JSON as MFP sent it, for detail views that show every field (one GET against the key's budget). */
+    suspend fun getRaw(key: String, path: String): JsonElement = call(key, "GET", path)
+
     suspend fun placeOrder(key: String, body: JsonObject) = write(key, "POST", "/v1/orders", body, idempotent = true)
 
     /** Limit ladder from start to end price (2–10 rungs); each rung is an ordinary limit order. */
