@@ -56,6 +56,10 @@ class TradeApi(private val http: OkHttpClient) {
             call(key, "GET", "/v1/markets/${enc(marketId)}/quote?side=$side&size=$size"),
         ).data
 
+    /** One order's current state: the outcome of an order that was still executing when it was placed. */
+    suspend fun order(key: String, orderId: String): Order =
+        restJson.decodeFromJsonElement(DataOne.serializer(Order.serializer()), call(key, "GET", "/v1/orders/${enc(orderId)}")).data
+
     /** A GET's whole JSON as MFP sent it, for detail views that show every field (one GET against the key's budget). */
     suspend fun getRaw(key: String, path: String): JsonElement = call(key, "GET", path)
 
@@ -123,9 +127,14 @@ class TradeApi(private val http: OkHttpClient) {
             try {
                 val res = raw(key, method, path, body, idem)
                 if (res.status in 200..299) {
-                    val data = (res.json as? JsonObject)?.get("data") as? JsonObject
-                    val order = data?.let { d -> (d["order"] as? JsonObject ?: d).let { runCatching { restJson.decodeFromJsonElement(Order.serializer(), it) }.getOrNull() } }
-                    return TradeResult.Ok(order, queued = data?.str("queued") == "true")
+                    val root = res.json as? JsonObject
+                    val data = root?.get("data") as? JsonObject
+                    // Only an order is read as one: exit batches answer with the position and ladders with
+                    // a ladder, which used to decode as a made-up "open long" order in the result banner.
+                    val order = data?.let { d -> d["order"] as? JsonObject ?: d.takeIf { "type" in it && "side" in it && "status" in it } }
+                        ?.let { runCatching { restJson.decodeFromJsonElement(Order.serializer(), it) }.getOrNull() }
+                    // "queued" sits beside "data" on every write but cancel, where it is inside.
+                    return TradeResult.Ok(order, queued = root?.str("queued") == "true" || data?.str("queued") == "true")
                 }
                 if (res.status == 429 && attempt < 2) { delay((res.retryAfter ?: 1) * 1000L); return@repeat }
                 return rejection(res)
@@ -155,7 +164,9 @@ class TradeApi(private val http: OkHttpClient) {
     private class Raw(val status: Int, val json: JsonElement?, val retryAfter: Long?)
 
     private suspend fun call(key: String, method: String, path: String): JsonElement {
+        GetBudget.check()
         val res = raw(key, method, path, null, null)
+        if (res.status == 429) GetBudget.limited(res.retryAfter)
         if (res.status !in 200..299) {
             val r = rejection(res); throw ApiException(res.status, r.code, r.message)
         }

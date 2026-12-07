@@ -108,6 +108,13 @@ data class Order(
     val status: String = "",
     val bracketRole: String? = null,
     val leverage: Double? = null,
+    val timeInForce: String? = null,
+    /** On a filled order, the price [size] executed at. */
+    val fillPrice: Double? = null,
+    /** Quantity filled by earlier fragments only: 0 on an order that filled in one go (then [size] is what executed). */
+    val filledSize: Double? = null,
+    val cancelReason: String? = null,
+    val rejectReason: String? = null,
     /** Set by Repo.exitsOf when this resting limit covers the whole position: it is the position's TP. */
     @kotlinx.serialization.Transient val restingTp: Boolean = false,
 ) {
@@ -198,7 +205,15 @@ data class FillPage(val data: List<Fill> = emptyList(), val hasMore: Boolean = f
 
 /** Exposure caps from GET /v1/accounts/{id}/trading-policy (advisory). */
 @Serializable
-data class PolicyLimits(val maxPositionValueUsd: Double? = null, val maxOpenPositions: Double? = null)
+data class PolicyLimits(
+    val maxPositionValueUsd: Double? = null, val maxOpenPositions: Double? = null,
+    /** Shortest gap MFP allows between two orders on the account, if any. */
+    val orderCooldownMs: Double? = null,
+)
+
+/** The slippage tolerance MFP accepts on market orders, in basis points. */
+@Serializable
+data class SlippageBounds(val min: Double? = null, val max: Double? = null)
 
 @Serializable
 data class PolicyRule(val id: String = "")
@@ -210,6 +225,7 @@ data class PolicyCompetition(val openingExposureRestricted: Boolean = false)
 data class TradingPolicy(
     val limits: PolicyLimits? = null,
     val maximumTotalNotionalUsd: Double? = null,
+    val slippageToleranceBps: SlippageBounds? = null,
     val accountRules: List<PolicyRule> = emptyList(),
     /** Present only on competition accounts. */
     val competition: PolicyCompetition? = null,

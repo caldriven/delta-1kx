@@ -264,14 +264,21 @@ private fun TradingPage(repo: Repo) {
     val p = repo.prefs
     Section("Confirmations", ORDERS, Icons.Filled.TouchApp) {
         var confirm by remember { mutableStateOf(p.confirmOrders) }
-        Toggle("Confirm orders", "Off = one tap", confirm, ORDERS) { confirm = it; p.confirmOrders = it }
+        Toggle("Confirm orders", "New orders, partial closes, cancels and stops moved on the chart. Off = one tap", confirm, ORDERS) { confirm = it; p.confirmOrders = it }
         var confirmAll by remember { mutableStateOf(p.confirmCloseAll) }
-        Toggle("Confirm full closes", "Close, close all, hold to close", confirmAll, ORDERS) { confirmAll = it; p.confirmCloseAll = it }
+        Toggle("Confirm full closes", "Close 100% and Close all. Hold to close never asks: the hold is the confirmation", confirmAll, ORDERS) { confirmAll = it; p.confirmCloseAll = it }
     }
     Section("Market orders", ORDERS, Icons.Filled.TouchApp) {
         var slip by remember { mutableStateOf(p.slippageBps) }
         ChipPick("Max slippage", listOf(5, 10, 20, 50, 100), slip, ORDERS, { String.format(Locale.US, "%.2f%%", it / 100.0).replace(".00%", "%") }) {
             slip = it; p.slippageBps = it
+        }
+        var smart by remember { mutableStateOf(p.smartMarket) }
+        Toggle("Smart market orders", "Market orders go out in small pieces that never pay past the 1m candle", smart, ORDERS) { smart = it; p.smartMarket = it }
+        if (smart) {
+            var pieces by remember { mutableStateOf(p.smartPieces) }
+            ChipPick("Pieces", listOf(2, 3, 5, 8, 10), pieces, ORDERS, { "$it" }) { pieces = it; p.smartPieces = it }
+            Note("Each piece is an immediate-or-cancel limit at the candle's high (buy) or low (sell), sized to at most half of what the book shows inside it. If price sits at the edge it waits; after 60s the rest is left unfilled. Closes and the quick close buttons stay plain market orders.")
         }
         var quick by remember { mutableStateOf(p.quickSizes.joinToString(", ")) }
         AppInput("Quick sizes $ (up to 4, comma separated)", quick, { quick = it; p.quickSizes = it.split(",").mapNotNull { s -> s.trim().toIntOrNull() }.take(4) },
@@ -634,6 +641,8 @@ private fun ChartPage(repo: Repo) {
         }
     }
     Section("Indicator bar", DATA, Icons.Filled.Bolt) {
+        var bar by remember { mutableStateOf(p.indBarOpen) }
+        Toggle("Show the indicator bar", "The row of toggles above the chart. Tapping Chart on the Trade tab also folds it", bar, DATA) { bar = it; p.indBarOpen = it }
         Note("Which toggles show in the bar above the chart.")
         var ps by remember { mutableStateOf(p.chipPos) }
         Toggle("Position lines", "Net PnL box, TP/SL, DLL, Max DD and pass target", ps, DATA) { ps = it; p.chipPos = it; if (!it) p.showPosLines = true }

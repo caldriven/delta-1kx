@@ -175,7 +175,7 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
             val d = repo.market.candleHistory(market.provider, market.coin, "1d", 40)
             if (d.isNotEmpty()) days = d
             // Every 10 min, and right after 00:00 UTC so the day open switches to the new daily candle at once.
-            delay(if (d.isEmpty()) 5_000 else minOf(600_000L, com.alex.mfppro.data.ServerClock.untilUtcMidnight() + 3_000))
+            delay(if (d.isEmpty()) 30_000 else minOf(600_000L, com.alex.mfppro.data.ServerClock.untilUtcMidnight() + 3_000))
         }
     }
     // Custom daily open time (Settings): a week of 1h candles, since UTC daily candles don't line up with it.
@@ -186,7 +186,7 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
         while (true) {
             val h = repo.market.candleHistory(market.provider, market.coin, "1h", 200)
             if (h.isNotEmpty()) hours = h
-            delay(if (h.isEmpty()) 5_000 else 300_000)
+            delay(if (h.isEmpty()) 30_000 else 300_000)
         }
     }
 
@@ -245,6 +245,21 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
     fun chartAct(a: ChartAsk, kind: com.alex.mfppro.data.Confirm = com.alex.mfppro.data.Confirm.Order) {
         if (repo.prefs.needsConfirm(kind)) confirmAsk = a else runChart(a)
     }
+    // How a chart exit executes: what the order being moved (or the position's exit on that side) already uses, else the last choice.
+    fun exitExecOf(e: ExitAsk) = e.order?.takeIf { it.exitGroup != null }?.exitExecution
+        ?: repo.exitsOf(e.p).firstOrNull { it.exitGroup == (if (e.tp) "tp" else "sl") }?.exitExecution
+        ?: if (e.tp) repo.prefs.tpExecution else repo.prefs.slExecution
+    fun applyExit(e: ExitAsk, exec: String) {
+        val p = e.p; val moving = e.order
+        when {
+            moving != null && moving.exitGroup != null -> tradeScope.launch { repo.moveExit(p, moving, e.price) }
+            moving != null -> tradeScope.launch { repo.moveLimit(p, moving, e.price) }
+            else -> {
+                if (e.tp) repo.prefs.tpExecution = exec else repo.prefs.slExecution = exec
+                tradeScope.launch { repo.setTpSl(p, if (e.tp) e.price else e.tp0, if (e.tp) e.sl0 else e.price, tpExec = exec.takeIf { e.tp }, slExec = exec.takeIf { !e.tp }) }
+            }
+        }
+    }
     // A TP or SL dropped from the chart: snapped to the tick, and only on its own side of the price,
     // since a stop through the price would close the position at once.
     // [order]: the existing TP/SL or reduce-only limit being moved; only that order changes.
@@ -253,7 +268,10 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
         val now = mark ?: p.entryPrice
         val wrong = if (tp == p.isLong) px <= now else px >= now
         if (wrong) repo.postMessage(if (tp) "Take profit must be ${if (p.isLong) "above" else "below"} the price" else "Stop loss must be ${if (p.isLong) "below" else "above"} the price")
-        else exitAsk = ExitAsk(p, tp, px, tp0, sl0, order)
+        else ExitAsk(p, tp, px, tp0, sl0, order).let { e ->
+            // Same rule as every other order action: asks when "Confirm orders" is on, otherwise goes straight away.
+            if (repo.prefs.needsConfirm(com.alex.mfppro.data.Confirm.Order)) exitAsk = e else applyExit(e, exitExecOf(e))
+        }
     }
     var showOpens by remember { mutableStateOf(repo.prefs.showOpens) }
     var showPivots by remember { mutableStateOf(repo.prefs.showPivots) }
@@ -333,7 +351,7 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
             PriceLine(px, if (buy) C.up else C.down, kind, parts = listOf(kind, fmtUsd(o.size * px), pctAway(px)),
                 drag = pos?.let { p -> LineDrag({ x -> exitPreview(p, x, "TP") }) { x -> askExit(p, true, x, null, null, o) } },
                 onRemove = { chartAct(ChartAsk("Cancel order", "$kind ${fmtPrice(px, market)}", C.down,
-                    listOf(ConfirmRow("Value", fmtUsd(o.size * px))), "Cancel order") { repo.cancelOrder(o) }) })
+                    listOf(ConfirmRow("Value", fmtUsd(o.size * px))), "Cancel order") { repo.cancelOrder(o) }.apply { dismiss = "Keep" }) })
         } + listOfNotNull(draft.price?.takeIf { compact && draft.on }?.let { px ->
             val col = if (draft.buy) C.up else C.down
             PriceLine(px, col, "Limit", parts = listOf(if (draft.buy) "Limit buy · draft" else "Limit sell · draft", pctAway(px)),
@@ -659,7 +677,7 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
     }
 
     confirmAsk?.let { a ->
-        ConfirmDialog(a.title, a.headline, a.color, a.rows, confirm = a.confirm, onDismiss = { confirmAsk = null }) {
+        ConfirmDialog(a.title, a.headline, a.color, a.rows, confirm = a.confirm, dismiss = a.dismiss, onDismiss = { confirmAsk = null }) {
             confirmAsk = null; runChart(a)
         }
     }
@@ -669,9 +687,7 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
         val em = repo.market(p.marketId)
         // How this exit executes: what it already uses, else the last choice.
         val moving = e.order
-        var exec by remember(e) { mutableStateOf(moving?.takeIf { it.exitGroup != null }?.exitExecution
-            ?: repo.exitsOf(p).firstOrNull { it.exitGroup == (if (e.tp) "tp" else "sl") }?.exitExecution
-            ?: if (e.tp) repo.prefs.tpExecution else repo.prefs.slExecution) }
+        var exec by remember(e) { mutableStateOf(exitExecOf(e)) }
         val pnl = p.pnlAt(e.price)
         val pct = (e.price / p.entryPrice - 1) * 100 * (if (p.isLong) 1 else -1)
         ConfirmDialog(
@@ -686,14 +702,7 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
             extra = { if (moving == null) ExitExecPicker(e.tp, exec, p.provider) { exec = it } },
         ) {
             exitAsk = null
-            when {
-                moving != null && moving.exitGroup != null -> tradeScope.launch { repo.moveExit(p, moving, e.price) }
-                moving != null -> tradeScope.launch { repo.moveLimit(p, moving, e.price) }
-                else -> {
-                    if (e.tp) repo.prefs.tpExecution = exec else repo.prefs.slExecution = exec
-                    tradeScope.launch { repo.setTpSl(p, if (e.tp) e.price else e.tp0, if (e.tp) e.sl0 else e.price, tpExec = exec.takeIf { e.tp }, slExec = exec.takeIf { !e.tp }) }
-                }
-            }
+            applyExit(e, exec)
         }
     }
 
@@ -701,7 +710,10 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
 }
 
 /** A chart-box action waiting for confirmation. */
-private class ChartAsk(val title: String, val headline: String, val color: Color, val rows: List<ConfirmRow>, val confirm: String, val run: suspend () -> Unit)
+private class ChartAsk(val title: String, val headline: String, val color: Color, val rows: List<ConfirmRow>, val confirm: String, val run: suspend () -> Unit) {
+    /** The button that backs out; "Keep" when the action itself is a cancel. */
+    var dismiss = "Cancel"
+}
 
 private class ExitAsk(val p: com.alex.mfppro.data.Position, val tp: Boolean, val price: Double, val tp0: Double?, val sl0: Double?, val order: com.alex.mfppro.data.Order? = null)
 
@@ -905,7 +917,9 @@ internal fun MarketPicker(repo: Repo, markets: List<Market>, classes: Map<String
         val open = extras[m.marketId]?.dayOpen?.takeIf { it > 0 } ?: return null
         return (px / open - 1) * 100
     }
-    fun value(m: Market): Double? = when (sortBy) { "24h" -> sinceOpen(m); "4h" -> chg4h[m.marketId]; "vol" -> stats[m.feedKey]?.dayNtlVlm; else -> null }
+    // Until most opens have loaded (MFP limits history requests), rank on the feed's rolling 24h: one measure for all.
+    val opensReady = markets.count { (extras[it.marketId]?.dayOpen ?: 0.0) > 0 } >= markets.size * 0.8
+    fun value(m: Market): Double? = when (sortBy) { "24h" -> if (opensReady) sinceOpen(m) else stats[m.feedKey]?.change24hPct; "4h" -> chg4h[m.marketId]; "vol" -> stats[m.feedKey]?.dayNtlVlm; else -> null }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = C.panel) {
         AppInput("", q, { q = it }, Modifier.fillMaxWidth().padding(horizontal = 12.dp), placeholder = "Search")
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -942,7 +956,7 @@ internal fun MarketPicker(repo: Repo, markets: List<Market>, classes: Map<String
                     }
                     Column(horizontalAlignment = Alignment.End) {
                         Text(fmtPrice(stats[m.feedKey]?.markPx), style = num.copy(fontSize = 12.sp))
-                        Text((if (sortBy == "4h") "4h " else "24h ") + fmtPct(chg), style = num.copy(fontSize = 11.sp, color = pnlColor(chg)))
+                        Text((if (sortBy == "4h") "4h " else "Day ") + fmtPct(chg), style = num.copy(fontSize = 11.sp, color = pnlColor(chg)))
                     }
                 }
             }

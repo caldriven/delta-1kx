@@ -253,6 +253,8 @@ fun ConfirmDialog(
     rows: List<ConfirmRow> = emptyList(),
     note: String? = null,
     confirm: String = "Confirm",
+    /** The button that backs out. "Keep" where the action itself is a cancel. */
+    dismiss: String = "Cancel",
     onDismiss: () -> Unit,
     /** Extra choices shown under the rows, e.g. how a TP or SL executes. */
     extra: (@Composable () -> Unit)? = null,
@@ -278,7 +280,7 @@ fun ConfirmDialog(
                 Box(
                     Modifier.weight(1f).height(48.dp).clip(RoundedCornerShape(10.dp)).border(1.dp, C.line, RoundedCornerShape(10.dp)).clickable(onClick = onDismiss),
                     contentAlignment = Alignment.Center,
-                ) { Text("Cancel", color = C.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
+                ) { Text(dismiss, color = C.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
                 Box(
                     Modifier.weight(1.4f).height(48.dp).clip(RoundedCornerShape(10.dp)).background(color).clickable { haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress); onConfirm() },
                     contentAlignment = Alignment.Center,

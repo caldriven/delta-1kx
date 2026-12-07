@@ -39,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.ui.draw.clip
@@ -125,7 +126,7 @@ fun PositionActions(repo: Repo, p: Position, mark: Double?) {
                 act("Close 50% ${p.symbol}", "Market close ${usd(p.size * 0.5)} of ${p.symbol}", true) { repo.closePosition(p, 0.5) }
             }
             PillBtn("Limit close", w, enabled = !busy) { limitOpen = true }
-            PillBtn("Close all", w, color = Color.White, fill = C.down, enabled = !busy) {
+            PillBtn("Close 100%", w, color = Color.White, fill = C.down, enabled = !busy) {
                 act("Close ${ticker(p.symbol, p.provider)}", "Market close all ${usd(p.size)} of ${ticker(p.symbol, p.provider)}" + (mark?.let { " · PnL ${fmtUsd(net(p.pnlAt(it)), true)}" } ?: ""), true, kind = com.alex.mfppro.data.Confirm.Full) { repo.closePosition(p) }
             }
         }
@@ -500,9 +501,9 @@ fun OrderRow(repo: Repo, o: Order, account: String) {
                 Text(account, color = C.muted, fontSize = 11.sp)
             }
             Text(
-                if (o.type == "chase") "${o.side} ${fmtSize(o.size)} ${om?.symbol ?: ""} · chasing the best ${if (o.side == "buy") "bid" else "ask"}" +
+                if (o.type == "chase") "${o.side.replaceFirstChar { it.uppercase() }} ${fmtSize(o.size)} ${om?.symbol ?: ""} · chasing the best ${if (o.side == "buy") "bid" else "ask"}" +
                     (o.chaseCapPrice?.let { " · cap ${fmtPrice(it, om)}" } ?: "")
-                else "${o.side} ${(o.limitPrice ?: o.triggerPrice)?.let { fmtUsd(o.size * it) } ?: fmtSize(o.size)} @ ${fmtPrice(o.limitPrice ?: o.triggerPrice, om)}" + (if (o.triggerPrice != null && o.limitPrice != null) " (trigger ${fmtPrice(o.triggerPrice, om)})" else ""),
+                else "${o.side.replaceFirstChar { it.uppercase() }} ${(o.limitPrice ?: o.triggerPrice)?.let { fmtUsd(o.size * it) } ?: fmtSize(o.size)} @ ${fmtPrice(o.limitPrice ?: o.triggerPrice, om)}" + (if (o.triggerPrice != null && o.limitPrice != null) " (trigger ${fmtPrice(o.triggerPrice, om)})" else ""),
                 style = num.copy(fontSize = 12.sp, color = C.muted),
             )
         }
@@ -517,7 +518,7 @@ fun OrderRow(repo: Repo, o: Order, account: String) {
             }
         }
         if (askCancel) ConfirmDialog("Cancel order", "${ticker(o.symbol, om?.provider ?: "")} ${fmtPrice(o.limitPrice ?: o.triggerPrice, om)}", C.down,
-            confirm = "Cancel order", onDismiss = { askCancel = false }) {
+            confirm = "Cancel order", dismiss = "Keep", onDismiss = { askCancel = false }) {
             askCancel = false; scope.launch { repo.cancelOrder(o) }
         }
         if (ask) ConfirmDialog("Remove stop loss", "${ticker(o.symbol, om?.provider ?: "")} SL ${fmtPrice(o.triggerPrice ?: o.limitPrice, om)}", C.down,
@@ -535,7 +536,7 @@ fun Act(label: String, color: Color = C.text, enabled: Boolean = true, modifier:
         textAlign = androidx.compose.ui.text.style.TextAlign.Center,
         modifier = modifier.clip(shape)
             .then(if (fill != null) Modifier.background(if (enabled) fill else fill.copy(alpha = 0.3f)) else Modifier.background(C.panel2).border(1.dp, C.line, shape))
-            .clickable(enabled = enabled, onClick = onClick).padding(horizontal = 4.dp, vertical = 7.dp),
+            .clickable(enabled = enabled, onClick = onClick).heightIn(min = 40.dp).wrapContentHeight(Alignment.CenterVertically).padding(horizontal = 4.dp),
     )
 }
 
@@ -546,7 +547,7 @@ private fun PillBtn(label: String, modifier: Modifier, color: Color = C.text, en
     Text(
         label, color = if (enabled) color else C.muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
         textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-        modifier = modifier.height(34.dp).clip(shape)
+        modifier = modifier.height(40.dp).clip(shape)
             .then(if (fill != null) Modifier.background(if (enabled) fill.copy(alpha = 0.85f) else fill.copy(alpha = 0.25f))
                 else Modifier.background(C.panel2).border(1.dp, if (enabled && color != C.text) color.copy(alpha = 0.6f) else C.line, shape))
             .clickable(enabled = enabled, onClick = onClick).wrapContentHeight(Alignment.CenterVertically),
@@ -588,7 +589,7 @@ fun QuickClose(repo: Repo, p: Position, mark: Double?, mini: Boolean = false) {
     val bpsTxt = String.format(java.util.Locale.US, "%.0f bp", repo.prefs.closeMarginBps)
     // Mini: three short buttons that sit beside the position instead of under it.
     Row(if (mini) Modifier else Modifier.fillMaxWidth().padding(horizontal = 10.dp).padding(top = 2.dp, bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(if (mini) 3.dp else 5.dp)) {
-        val w = if (mini) Modifier.size(46.dp, 28.dp) else Modifier.weight(1f)
+        val w = if (mini) Modifier.width(48.dp) else Modifier.weight(1f)
         PillBtn(if (mini) "Post" else "Post-only close", w, color = C.accent, enabled = !busy && limitPx != null) {
             val px = limitPx ?: return@PillBtn
             act("Post-only close ${ticker(p.symbol, p.provider)}",

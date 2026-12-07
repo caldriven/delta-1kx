@@ -441,7 +441,7 @@ fun PairTicket(repo: Repo, request: PairRequest, onDismiss: () -> Unit) {
         put("account_id", acc!!.account.id); put("market_id", m.marketId)
         put("side", if (buy) "buy" else "sell"); put("size", size)
         put("type", "market"); put("expected_price", px)
-        put("slippage_tolerance_bps", repo.prefs.slippageBps)
+        put("slippage_tolerance_bps", repo.slippageBps(acc!!.account.id))
         // A leg added to a position keeps that position's leverage and margin mode.
         put("leverage", held?.leverage?.toInt() ?: lev)
         put("margin_mode", held?.marginMode ?: if (isolated) "isolated" else "cross")

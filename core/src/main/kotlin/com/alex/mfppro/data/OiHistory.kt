@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -48,6 +49,21 @@ class OiHistoryApi(private val http: OkHttpClient) {
         }
         if (list.size < 2 || list.first() <= 0) return null
         return (list.last() / list.first() - 1) * 100
+    }
+
+    /**
+     * The price at [t] (a session open) from the venue's own candles, or null where the venue has
+     * no public ones. Not counted against MFP's history allowance, so a whole list loads in seconds.
+     */
+    suspend fun openAt(provider: String, coin: String, t: Long): Double? {
+        if (provider != "binance") return null
+        // 15-minute bars line up with every time zone's midnight.
+        val bars = get("https://fapi.binance.com/fapi/v1/klines?symbol=$coin&interval=15m&startTime=$t&limit=1") as? JsonArray
+        val bar = bars?.firstOrNull() as? JsonArray ?: return null
+        val at = bar.getOrNull(0)?.jsonPrimitive?.content?.toLongOrNull() ?: return null
+        // A market that was shut at the open: leave it to the daily candle.
+        if (at - t !in 0 until 900_000) return null
+        return bar.getOrNull(1)?.jsonPrimitive?.content?.toDoubleOrNull()?.takeIf { it > 0 }
     }
 
     private suspend fun binance(coin: String, range: OiRange): OiHistory = coroutineScope {
