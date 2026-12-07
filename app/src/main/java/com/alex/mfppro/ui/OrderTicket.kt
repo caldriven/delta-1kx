@@ -195,18 +195,19 @@ fun OrderTicket(repo: Repo, market: Market, request: TicketRequest, onDismiss: (
     val sideCol = if (buy) C.up else C.down
     val sideWord = if (buy) "Long" else "Short"
 
-    // Size-aware quote for market orders, refreshed while the ticket is open.
+    // Size-aware quote for market orders: fetched when the size or side changes (once typing pauses), then
+    // refreshed every 15 s while the ticket is open and on screen.
     // Keyed on what the user typed, not on size (which moves with every book tick); size is read fresh each loop.
     val sizeNow by androidx.compose.runtime.rememberUpdatedState(size)
     LaunchedEffect(usdText, buy, limit, stop, chase) {
         quote = null
         val key = repo.apiKey.value ?: return@LaunchedEffect
         if (limit || stop || chase || usdText.isBlank()) return@LaunchedEffect
-        delay(300)
+        delay(600)
         while (true) {
-            if (sizeNow > 0) runCatching { repo.trade.quote(key, market.marketId, if (buy) "buy" else "sell", sizeNow) }.onSuccess { quote = it }
-            // Quotes count against MFP's 60 reads a minute per key, shared with everything else the app reads.
-            delay(5_000)
+            if (sizeNow > 0 && repo.visible.value) runCatching { repo.trade.quote(key, market.marketId, if (buy) "buy" else "sell", sizeNow) }.onSuccess { quote = it }
+            // Quotes count against MFP's 60 reads a minute per key, shared with everything else the app reads (and other devices).
+            delay(15_000)
         }
     }
 

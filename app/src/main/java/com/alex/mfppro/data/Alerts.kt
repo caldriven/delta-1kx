@@ -26,6 +26,9 @@ private const val CH_ALERTS = "risk_alerts"
 private const val CH_MONITOR = "monitor"
 private const val CH_TRADES = "trade_events"
 private const val CH_POSITIONS = "positions"
+/** Quiet summaries of what happened while the app was disconnected (replayed or caught-up fills, price alerts). */
+private const val CH_AWAY = "while_away"
+private const val AWAY_ID = 9_100
 /** Live summary (the monitor's foreground notification) and one ongoing notification per position under it. */
 private const val GROUP_POSITIONS = "com.alex.mfppro.POSITIONS"
 private const val MONITOR_ID = 42
@@ -50,6 +53,9 @@ class AlertMonitor(private val ctx: Context, private val repo: Repo) {
             description = "One live notification per open position while the background monitor runs"
             setShowBadge(false)
         })
+        nm.createNotificationChannel(NotificationChannel(CH_AWAY, "While you were away", NotificationManager.IMPORTANCE_LOW).apply {
+            description = "Fills and price alerts that happened while the app was disconnected, summed up quietly"
+        })
         repo.scope.launch {
             while (isActive) {
                 // Every 2 s on screen; every 5 s in the background, where it only feeds notifications.
@@ -62,12 +68,19 @@ class AlertMonitor(private val ctx: Context, private val repo: Repo) {
         repo.scope.launch {
             repo.account.fills.collect { o ->
                 val f = runCatching { restJson.decodeFromJsonElement(Fill.serializer(), o) }.getOrNull() ?: return@collect
-                runCatching { onFill(f) }
+                // Replayed after a reconnect or read back after a gap: it happened while away. Summed up
+                // quietly; only a liquidation still sounds the alarm.
+                val away = o["_replay"] != null || o["_catchup"] != null
+                runCatching { if (away && !f.isLiquidation) onAwayFill(f) else onFill(f, away) }
             }
         }
         // Price alerts set on MFP fire through the account stream (once per fire).
         repo.scope.launch {
             repo.account.priceAlerts.collect { a -> runCatching { onPriceAlert(a) } }
+        }
+        // A liquidation also shows as the position closing with close_reason "liquidation".
+        repo.scope.launch {
+            repo.account.positionClosed.collect { c -> runCatching { onPositionClosed(c) } }
         }
     }
 
@@ -79,7 +92,65 @@ class AlertMonitor(private val ctx: Context, private val repo: Repo) {
         val px = (s("trigger_price") ?: s("price"))?.toDoubleOrNull()
         val cond = when (s("condition")) { "above", "crosses_above", "gte" -> "rose to"; "below", "crosses_below", "lte" -> "fell to"; else -> "hit" }
         val note = s("note")?.takeIf { it.isNotBlank() }
+        // Resent after a reconnect: it fired while away, so quietly and with the time it fired.
+        if (a["_replay"] != null) {
+            val at = epochMsOf(a["triggered_at"])?.let { java.text.SimpleDateFormat("HH:mm", Locale.getDefault()).format(java.util.Date(it)) }
+            trade((s("alert_id") ?: s("id") ?: sym).hashCode() + 7, "Price alert: $sym $cond ${px?.let(::px) ?: ""}".trim(),
+                listOfNotNull(at?.let { "Fired at $it while you were away" } ?: "Fired while you were away", note).joinToString(" · "),
+                sub = "While you were away", quiet = true)
+            return
+        }
         trade((s("alert_id") ?: s("id") ?: sym).hashCode() + 7, "Price alert: $sym $cond ${px?.let(::px) ?: ""}".trim(), note ?: "MFP price alert", sub = "Price alert")
+    }
+
+    private val Fill.isLiquidation get() = type == "liquidation" || type == "close_out"
+
+    // Fills that happened while away, gathered for ~2 s into one quiet summary.
+    private val awayFills = ArrayList<Fill>()
+    private var awayJob: kotlinx.coroutines.Job? = null
+
+    private fun onAwayFill(f: Fill) {
+        val p = repo.prefs.notifyFor(f.accountId)
+        if (p.muted || !(p.fills || p.stops)) return
+        synchronized(awayFills) {
+            awayFills += f
+            awayJob?.cancel()
+            awayJob = repo.scope.launch { delay(2_000); flushAway() }
+        }
+    }
+
+    private fun flushAway() {
+        val list = synchronized(awayFills) { awayFills.toList().also { awayFills.clear() } }
+        if (list.isEmpty()) return
+        val net = list.sumOf { it.realizedPnl - it.fee }
+        val stops = list.count { it.type.startsWith("stop") && it.reduceOnly }
+        val accts = list.map { it.accountId }.distinct()
+        val where = accts.singleOrNull()?.let { id -> repo.account.accounts.value[id]?.let { it.account.name.ifBlank { "#" + it.account.accountNumber } } }
+            ?: "${accts.size} accounts"
+        trade(AWAY_ID, "While you were away: ${list.size} fill${if (list.size == 1) "" else "s"}, net ${fmtSigned(net)}",
+            listOfNotNull(stops.takeIf { it > 0 }?.let { "$it stop${if (it == 1) "" else "s"} hit" }, where).joinToString(" · "),
+            sub = "While you were away", quiet = true)
+    }
+
+    // One liquidation alarm per account and market, whether the fill or the position close comes first.
+    private val liqAt = HashMap<String, Long>()
+    private fun firstLiquidation(accountId: String, marketId: String): Boolean = synchronized(liqAt) {
+        val now = System.currentTimeMillis()
+        liqAt.values.removeAll { now - it > 10 * 60_000 }
+        val k = "$accountId|$marketId"
+        if (liqAt.containsKey(k)) false else { liqAt[k] = now; true }
+    }
+
+    private fun onPositionClosed(c: PositionClosed) {
+        if (c.reason != "liquidation") return
+        val pos = c.position
+        val p = repo.prefs.notifyFor(pos.accountId)
+        if (p.muted || !p.breach) return
+        if (!firstLiquidation(pos.accountId, pos.marketId)) return
+        val name = repo.account.accounts.value[pos.accountId]?.let { it.account.name.ifBlank { "#" + it.account.accountNumber } } ?: ""
+        val sym = com.alex.mfppro.ui.ticker(pos.symbol, pos.provider)
+        trade(pos.id.hashCode() + 3, "Liquidated${if (c.replay) " while you were away" else ""}: $sym",
+            listOf("${if (pos.isLong) "Long" else "Short"} closed by liquidation", name).filter { it.isNotBlank() }.joinToString(" · "), alarm = true)
     }
 
     private val status = HashMap<String, String>()
@@ -88,14 +159,14 @@ class AlertMonitor(private val ctx: Context, private val repo: Repo) {
     // Last PnL step seen, keyed "kind|positionId" (u = $, p = % of position, e = % of equity, r = % of loss limit).
     private val steps = HashMap<String, Long>()
 
-    private fun onFill(f: Fill) {
+    private fun onFill(f: Fill, away: Boolean = false) {
         val p = repo.prefs.notifyFor(f.accountId)
         if (p.muted) return
         val name = repo.account.accounts.value[f.accountId]?.let { it.account.name.ifBlank { "#" + it.account.accountNumber } } ?: ""
         val sym = com.alex.mfppro.ui.ticker(f.symbol, f.provider)
         when {
-            f.type == "liquidation" || f.type == "close_out" -> if (p.breach)
-                trade(f.id.hashCode(), "${if (f.type == "liquidation") "Liquidated" else "Closed out"}: $sym", "${fmtSigned(f.realizedPnl)} · $name", alarm = true)
+            f.isLiquidation -> if (p.breach && firstLiquidation(f.accountId, f.marketId))
+                trade(f.id.hashCode(), "${if (f.type == "liquidation") "Liquidated" else "Closed out"}${if (away) " while you were away" else ""}: $sym", "${fmtSigned(f.realizedPnl)} · $name", alarm = true)
             f.type.startsWith("stop") && f.reduceOnly -> if (p.stops)
                 trade(f.id.hashCode(), "Stop loss hit: $sym", "${fmtSigned(f.realizedPnl - f.fee)} at ${px(f.fillPrice)} · $name", alarm = true)
             f.realizedPnl != 0.0 -> if (p.fills)
@@ -177,7 +248,7 @@ class AlertMonitor(private val ctx: Context, private val repo: Repo) {
         return null
     }
 
-    private fun trade(id: Int, title: String, text: String, alarm: Boolean = false, sub: String? = null) {
+    private fun trade(id: Int, title: String, text: String, alarm: Boolean = false, sub: String? = null, quiet: Boolean = false) {
         // With the app on screen a system notification only gets in the way: a quiet line in the app instead.
         if (repo.visible.value) { inApp.tryEmit(InApp(title, text, alarm)); return }
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -186,12 +257,13 @@ class AlertMonitor(private val ctx: Context, private val repo: Repo) {
         val open = PendingIntent.getActivity(ctx, 0, Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         NotificationManagerCompat.from(ctx).notify(
             id,
-            NotificationCompat.Builder(ctx, if (alarm) CH_ALERTS else CH_TRADES)
+            NotificationCompat.Builder(ctx, if (alarm) CH_ALERTS else if (quiet) CH_AWAY else CH_TRADES)
                 .setSmallIcon(com.alex.mfppro.R.drawable.ic_stat_delta1)
                 // A label and colour per kind, so a risk alarm never reads like a routine fill.
                 .setSubText(sub ?: if (alarm) "Risk alert" else "Trade").setColor(if (alarm) 0xFFEF4444.toInt() else 0xFFF59E0B.toInt())
                 .setContentTitle(title).setContentText(text)
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setPriority(if (quiet && !alarm) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_HIGH)
+                .setSilent(quiet && !alarm)
                 .setCategory(if (alarm) NotificationCompat.CATEGORY_ALARM else NotificationCompat.CATEGORY_EVENT)
                 .setContentIntent(open).setAutoCancel(true).build(),
         )

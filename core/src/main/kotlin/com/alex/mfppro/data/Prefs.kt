@@ -472,6 +472,18 @@ class Prefs(private val secure: KvStore, private val plain: KvStore) {
     var chipPos: Boolean
         get() = plain.getBoolean("chip_pos", true)
         set(v) = plain.edit().putBoolean("chip_pos", v).apply()
+
+    /** Last fill id the account stream processed, per account: a reconnect catches up fills missed since. */
+    var lastFillIds: Map<String, String>
+        get() = plain.getString("last_fill_ids", null)?.let { s ->
+            runCatching {
+                (restJson.parseToJsonElement(s) as kotlinx.serialization.json.JsonObject).mapNotNull { (k, v) ->
+                    (v as? kotlinx.serialization.json.JsonPrimitive)?.content?.let { k to it }
+                }.toMap()
+            }.getOrNull()
+        } ?: emptyMap()
+        set(v) = plain.edit().putString("last_fill_ids",
+            kotlinx.serialization.json.JsonObject(v.mapValues { kotlinx.serialization.json.JsonPrimitive(it.value) }).toString()).apply()
 }
 
 /** What a confirm guards: an order-like action, or a full close (see [Prefs.needsConfirm]). */
