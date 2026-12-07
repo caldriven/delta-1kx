@@ -114,7 +114,6 @@ fun PositionsScreen(repo: Repo, onOpenMarket: (String) -> Unit, onOpenSettings: 
     val tradeAcc = rememberTradeAccount(repo)
     var dashAll by remember { mutableStateOf(repo.prefs.dashAll) }
     var closeAllFor by remember { mutableStateOf<AccountState?>(null) }
-    var nukeAsk by remember { mutableStateOf<Pair<List<String>, Int>?>(null) }
     val scope = rememberCoroutineScope()
 
     val all = activeAccounts(accounts)
@@ -148,7 +147,8 @@ fun PositionsScreen(repo: Repo, onOpenMarket: (String) -> Unit, onOpenSettings: 
             // The nuke: hold to market-close every position on every shown account.
             HoldButton("Hold to close ALL $total position${if (total > 1) "s" else ""}", C.down, Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
                 val ids = shown.filter { it.positions.isNotEmpty() }.map { it.account.id }
-                if (repo.prefs.confirmCloseAll) nukeAsk = ids to total else scope.launch { repo.closeAll(ids) }
+                // The hold is the confirmation: no dialog after it.
+                scope.launch { repo.closeAll(ids) }
             }
         }
         if (all.size > 1) item {
@@ -161,8 +161,8 @@ fun PositionsScreen(repo: Repo, onOpenMarket: (String) -> Unit, onOpenSettings: 
             val positions = s.positions.values.byFocus(repo.prefs.lastMarketId, marks)
             if (dashAll) item(key = "h_" + s.account.id) {
                 AccountStrip(s, marks) {
-                    // A small button next to the account name: always asks, unlike the hold-to-close one above.
-                    closeAllFor = s
+                    // A small button next to the account name: asks when "Confirm full closes" is on, like closing one position.
+                    if (repo.prefs.needsConfirm(com.alex.mfppro.data.Confirm.Full)) closeAllFor = s else scope.launch { repo.closeAll(listOf(s.account.id)) }
                 }
             }
             if (positions.isEmpty()) item(key = "e_" + s.account.id) {
@@ -185,14 +185,8 @@ fun PositionsScreen(repo: Repo, onOpenMarket: (String) -> Unit, onOpenSettings: 
     }
     }
 
-    nukeAsk?.let { (ids, n) ->
-        ConfirmDialog("Close everything", "Close ALL $n positions", C.down,
-            listOf(ConfirmRow("Accounts", "${ids.size}")), note = "Market close on every shown account.", confirm = "Close all",
-            onDismiss = { nukeAsk = null }) { nukeAsk = null; scope.launch { repo.closeAll(ids) } }
-    }
-
     closeAllFor?.let { acc ->
-        ConfirmDialog("Close all", accountName(acc), C.down,
+        ConfirmDialog("Close all (${acc.positions.size})", accountName(acc), C.down,
             listOf(ConfirmRow("Positions", "${acc.positions.size}"), ConfirmRow("Open PnL", fmtUsd(riskOf(acc, marks).upnl, true), pnlColor(riskOf(acc, marks).upnl))),
             confirm = "Close all", onDismiss = { closeAllFor = null }) { closeAllFor = null; scope.launch { repo.closeAll(listOf(acc.account.id)) } }
     }
@@ -211,7 +205,7 @@ private fun AccountStrip(s: AccountState, marks: Map<String, Double>, onCloseAll
             Tag(s.account.stage.ifBlank { "account" }, C.muted)
             if (s.lockedOut) { Spacer(Modifier.width(4.dp)); Tag("locked", C.down) }
             Spacer(Modifier.weight(1f))
-            if (s.positions.isNotEmpty()) Act("Close all", color = C.down, modifier = Modifier.padding(start = 6.dp), onClick = onCloseAll)
+            if (s.positions.isNotEmpty()) Act("Close all (${s.positions.size})", color = C.down, modifier = Modifier.padding(start = 6.dp), onClick = onCloseAll)
         }
         Row(Modifier.padding(top = 4.dp)) {
             Cell("Equity", fmtUsd(r.equity), Modifier.weight(1.2f))

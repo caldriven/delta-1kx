@@ -45,6 +45,11 @@ fun FillsTab(repo: Repo, acc: AccountState?, market: Market, onPickMarket: (Stri
     var reload by remember { mutableIntStateOf(0) }
     var all by remember { mutableStateOf(repo.prefs.fillsAllMarkets) }
     var shown by remember { mutableIntStateOf(30) }
+    // The fill whose full details are open (tap a row); its chart is a button inside.
+    var detail by remember { mutableStateOf<Fill?>(null) }
+    detail?.let { d ->
+        FillDetailSheet(repo, d, onOpenChart = { detail = null; onPickMarket(d.marketId) }) { detail = null }
+    }
     val id = acc?.account?.id
     // Reload when a position opens or closes on this account.
     val posKey = acc?.positions?.keys?.sorted()?.joinToString()
@@ -68,7 +73,7 @@ fun FillsTab(repo: Repo, acc: AccountState?, market: Market, onPickMarket: (Stri
             list.isEmpty() -> Text("No fills", color = C.muted, fontSize = 12.sp, modifier = Modifier.padding(16.dp, 8.dp))
             else -> {
                 Breakdown(list, all)
-                list.take(shown).forEach { f -> androidx.compose.runtime.key(f.id) { FillRow(f) { onPickMarket(f.marketId) } } }
+                list.take(shown).forEach { f -> androidx.compose.runtime.key(f.id) { FillRow(f) { detail = f } } }
                 if (list.size > shown) Text("Show more (${list.size - shown})", color = C.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.fillMaxWidth().clickable { shown += 30 }.padding(16.dp, 10.dp))
             }

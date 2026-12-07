@@ -15,6 +15,23 @@ fun restBase(key: String) = if (key.startsWith("fp_test_")) SANDBOX_REST else LI
 
 class ApiException(val status: Int, val code: String, message: String) : IOException(message)
 
+/**
+ * MFP counts GETs per API key (60 a minute live, 30 on the sandbox) and answers 429 with a
+ * Retry-After once over. Asking again before that only extends the block, so every GET is
+ * turned down here until it has passed.
+ */
+object GetBudget {
+    @Volatile private var holdUntil = 0L
+    fun check() {
+        val left = holdUntil - System.currentTimeMillis()
+        if (left > 0) throw ApiException(429, "rate_limited", "MFP rate limit: reads paused for ${left / 1000 + 1}s")
+    }
+    fun limited(retryAfterSec: Long?) {
+        holdUntil = System.currentTimeMillis() + (retryAfterSec ?: 60).coerceIn(1, 120) * 1000
+        Log.w("RestApi", "429 on a GET: holding reads for ${retryAfterSec ?: 60}s")
+    }
+}
+
 class RestApi(private val http: OkHttpClient) {
 
     suspend fun accounts(key: String): List<Account> =
@@ -54,8 +71,10 @@ class RestApi(private val http: OkHttpClient) {
         val req = Request.Builder().url(base + path).apply {
             if (key != null) header("Authorization", "Bearer $key")
         }.build()
+        if (key != null) GetBudget.check()
         http.newCall(req).execute().use { res ->
             val body = res.body?.string().orEmpty()
+            if (res.code == 429 && key != null) GetBudget.limited(res.header("Retry-After")?.toLongOrNull())
             if (!res.isSuccessful) throw parseError(res.code, body)
             restJson.decodeFromString<T>(body)
         }

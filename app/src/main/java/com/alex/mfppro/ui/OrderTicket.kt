@@ -137,6 +137,7 @@ fun OrderTicket(repo: Repo, market: Market, request: TicketRequest, onDismiss: (
     }
     var reduceOnly by remember { mutableStateOf(false) }
     var postOnly by remember { mutableStateOf(repo.prefs.postOnly) }
+    var smart by remember { mutableStateOf(repo.prefs.smartMarket) }
     var closeAsk by remember { mutableStateOf<Double?>(null) }
     var tpsl by remember { mutableStateOf(false) }
     var tpText by remember { mutableStateOf("") }
@@ -192,7 +193,7 @@ fun OrderTicket(repo: Repo, market: Market, request: TicketRequest, onDismiss: (
         else -> null
     }
     val sideCol = if (buy) C.up else C.down
-    val sideWord = if (buy) "Buy / Long" else "Sell / Short"
+    val sideWord = if (buy) "Long" else "Short"
 
     // Size-aware quote for market orders, refreshed while the ticket is open.
     // Keyed on what the user typed, not on size (which moves with every book tick); size is read fresh each loop.
@@ -204,7 +205,8 @@ fun OrderTicket(repo: Repo, market: Market, request: TicketRequest, onDismiss: (
         delay(300)
         while (true) {
             if (sizeNow > 0) runCatching { repo.trade.quote(key, market.marketId, if (buy) "buy" else "sell", sizeNow) }.onSuccess { quote = it }
-            delay(3_000)
+            // Quotes count against MFP's 60 reads a minute per key, shared with everything else the app reads.
+            delay(5_000)
         }
     }
 
@@ -235,6 +237,14 @@ fun OrderTicket(repo: Repo, market: Market, request: TicketRequest, onDismiss: (
             }
             return
         }
+        // Smart market: small pieces that never pay past the candle. It keeps working after this panel closes.
+        if (smart && !limit && !stop && !chase) {
+            repo.smartMarket("Smart $sideWord ${market.symbol}", com.alex.mfppro.data.SmartRequest(
+                a.account.id, market, buy, size, lev, if (isolated) "isolated" else "cross", reduceOnly,
+                tp?.let(::snapPx), sl?.let(::snapPx)))
+            onDismiss()
+            return
+        }
         val body = buildJsonObject {
             put("client_order_id", "mfppro-" + UUID.randomUUID().toString().take(13))
             put("account_id", a.account.id); put("market_id", market.marketId)
@@ -253,8 +263,9 @@ fun OrderTicket(repo: Repo, market: Market, request: TicketRequest, onDismiss: (
                 if (marketable && !postOnly) put("marketable_limit_acknowledged", true)
             } else {
                 put("type", "market")
-                put("expected_price", quote?.estimatedFillPrice ?: refPx ?: 0.0)
-                put("slippage_tolerance_bps", repo.prefs.slippageBps)
+                // MFP wants the midpoint the client saw; zero is refused outright.
+                (quote?.mid ?: refPx ?: mark)?.takeIf { it > 0 }?.let { put("expected_price", it) }
+                put("slippage_tolerance_bps", repo.slippageBps(a.account.id))
             }
             if (!reduceOnly) {
                 tp?.let { put("take_profit_price", snapPx(it)) }
@@ -452,6 +463,11 @@ fun OrderTicket(repo: Repo, market: Market, request: TicketRequest, onDismiss: (
             }
 
             Check("Reduce only", reduceOnly) { reduceOnly = it }
+            if (!limit && !stop && !chase && !scaled) {
+                Check("Smart market", smart) { smart = it; repo.prefs.smartMarket = it }
+                if (smart) Text("Sent as up to ${repo.prefs.smartPieces} small orders that never pay past the 1m candle's ${if (buy) "high" else "low"}. Waits if price is at the edge; whatever hasn't filled after 60s is left unfilled.",
+                    color = C.muted, fontSize = 11.sp, lineHeight = 15.sp)
+            }
             if (!reduceOnly && !scaled) Check("Take profit / Stop loss", tpsl) { tpsl = it }
             if (tpsl && !reduceOnly && !scaled) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -495,7 +511,7 @@ fun OrderTicket(repo: Repo, market: Market, request: TicketRequest, onDismiss: (
             Column(Modifier.padding(vertical = 10.dp).fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(C.bg).padding(10.dp)) {
                 Info(if (scaled) "Average price" else "Estimated price", fmtPrice(if (scaled) refPx else if (limit) limitPx else quote?.estimatedFillPrice ?: refPx))
                 if (ladderCrosses) Info("Warning", "Some rungs cross the book and fill at market", C.down)
-                if (!limit) Info("Max slippage", String.format(Locale.US, "%.2f%%", repo.prefs.slippageBps / 100.0))
+                if (!limit) Info("Max slippage", if (smart && !stop && !chase) "none past the candle" else String.format(Locale.US, "%.2f%%", repo.slippageBps(accountId) / 100.0))
                 Info("Notional", fmtUsd(usd))
                 Info("Margin", fmtUsd(usd / lev))
                 quote?.estimatedFee?.let { Info("Est. fee", fmtUsd(it)) }
@@ -521,11 +537,11 @@ fun OrderTicket(repo: Repo, market: Market, request: TicketRequest, onDismiss: (
                 chase -> "Chase" + (if (chasePct > 0) String.format(Locale.US, " %s%.2f%%", if (buy) "−" else "+", chasePct) else " at touch") + (capPx?.let { " · cap ${fmtPrice(snapPx(it), market)}" } ?: "")
                 scaled -> "Scaled ${fmtPrice(startPx?.let(::snapPx), market)} → ${fmtPrice(endPx?.let(::snapPx), market)} · $rungs rungs"
                 limit -> "Limit @ ${fmtPrice(limitPx?.let(::snapPx), market)}" + if (postOnly) " · post only" else ""
-                else -> "Market"
+                else -> if (smart) "Smart market · up to ${repo.prefs.smartPieces} pieces inside the 1m candle" else "Market"
             }),
             if (!limit && !stop && !chase && !scaled) ConfirmRow("Size", "${fmtSize(size)} ${market.symbol}") else null,
             if (!limit && !stop && !chase && !scaled) quote?.estimatedFillPrice?.let { ConfirmRow("Est. fill", fmtPrice(it, market)) } else null,
-            if (!limit && !stop && !chase && !scaled) ConfirmRow("Max slippage", String.format(Locale.US, "%.2f%%", repo.prefs.slippageBps / 100.0)) else null,
+            if (!limit && !stop && !chase && !scaled && !smart) ConfirmRow("Max slippage", String.format(Locale.US, "%.2f%%", repo.slippageBps(accountId) / 100.0)) else null,
             ConfirmRow("Leverage", "${lev}x ${if (isolated) "isolated" else "cross"}"),
             ConfirmRow("Account", acc?.let(::accountName) ?: ""),
             if (reduceOnly) ConfirmRow("Reduce only", "yes") else null,

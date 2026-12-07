@@ -65,6 +65,7 @@ class AccountStream(private val http: OkHttpClient, private val scope: Coroutine
     private var lastFrameAt = 0L
     private var lastPingAt = 0L
     private var pingSentAt = 0L
+    private var frameAt = 0L
     private var probeAt = 0L
     private var pingId = 1
     private var attempt = 0
@@ -118,6 +119,8 @@ class AccountStream(private val http: OkHttpClient, private val scope: Coroutine
     /** Check right now whether the socket still answers (foreground, network change). */
     fun probe() = scope.launch(serial) {
         val socket = ws ?: return@launch
+        // A socket still connecting has nothing to answer with yet; the silence check covers it.
+        if (_conn.value != Conn.Live) return@launch
         val now = System.currentTimeMillis()
         probeAt = now; lastPingAt = now; pingSentAt = now
         socket.send("""{"op":"ping","id":${pingId++}}""")
@@ -171,9 +174,10 @@ class AccountStream(private val http: OkHttpClient, private val scope: Coroutine
     }
 
     /** Called when the app returns to the foreground; [fresh] forces a new socket (been away a while). */
-    fun resume(fresh: Boolean = false) = scope.launch(serial) {
+    fun resume(fresh: Boolean = false, keepHealthy: Boolean = false) = scope.launch(serial) {
         if (key == null || _conn.value == Conn.AuthFailed) return@launch
-        if (fresh || ws == null || System.currentTimeMillis() - lastFrameAt > SILENCE_MS) {
+        val healthy = ws != null && _conn.value == Conn.Live && System.currentTimeMillis() - lastFrameAt <= SILENCE_MS
+        if ((fresh && !(keepHealthy && healthy)) || !healthy && (ws == null || System.currentTimeMillis() - lastFrameAt > SILENCE_MS)) {
             attempt = 0
             reconnectNow()
         } else probe()
@@ -184,6 +188,10 @@ class AccountStream(private val http: OkHttpClient, private val scope: Coroutine
         reconnectJob?.cancel()
         gen++
         ws?.cancel(); ws = null
+        probeAt = 0
+        // Cut off mid-snapshot: a resume would never finish it and nothing would publish again
+        // (state frozen while the badge says Live). Start over with a fresh snapshot.
+        if (building != null) { building = null; streamId = null }
         val myGen = gen
         val base = if (k.startsWith("fp_test_")) SANDBOX_STREAM else LIVE_STREAM
         val url = streamId?.let { "$base?resume=$it&last_seq=$lastSeq&since=$lastTime" } ?: base
@@ -192,7 +200,9 @@ class AccountStream(private val http: OkHttpClient, private val scope: Coroutine
         val req = Request.Builder().url(url).header("Authorization", "Bearer $k").build()
         ws = http.newWebSocket(req, object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
-                scope.launch(serial) { if (myGen == gen) handle(text) }
+                // Stamped on arrival: the round trip shown should not include the wait behind other frames.
+                val at = System.currentTimeMillis()
+                scope.launch(serial) { if (myGen == gen) { frameAt = at; handle(text) } }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -208,8 +218,12 @@ class AccountStream(private val http: OkHttpClient, private val scope: Coroutine
                 // A refused upgrade carries {"error":{"code","message"}} like the REST API.
                 val err = response?.let { r -> runCatching { r.body?.string() }.getOrNull() }
                     ?.let { runCatching { restJson.parseToJsonElement(it).jsonObject.obj("error")?.str("code") }.getOrNull() }
-                Log.w(TAG, "failure ${response?.code ?: ""} ${err ?: ""}: ${t.message}")
-                scope.launch(serial) { if (myGen == gen) onDrop(null, response, err) }
+                // A socket this client replaced itself fails with "Socket closed": not worth a warning.
+                scope.launch(serial) {
+                    if (myGen != gen) return@launch
+                    Log.w(TAG, "failure ${response?.code ?: ""} ${err ?: ""}: ${t.message}")
+                    onDrop(null, response, err)
+                }
             }
         })
     }
@@ -259,7 +273,7 @@ class AccountStream(private val http: OkHttpClient, private val scope: Coroutine
             }
             "snapshot" -> applySnapshot(f)
             "snapshot_end" -> building?.let { _accounts.value = it.toMap(); building = null }
-            "pong" -> _rtt.value = System.currentTimeMillis() - pingSentAt
+            "pong" -> _rtt.value = (frameAt - pingSentAt).coerceAtLeast(0)
             "heartbeat" -> _upstream.value = f["upstream_connected"]?.jsonPrimitive?.booleanOrNull ?: true
             "reconnect" -> reconnectNow()
             "error" -> Log.w(TAG, "error frame: $text")
@@ -300,11 +314,34 @@ class AccountStream(private val http: OkHttpClient, private val scope: Coroutine
                     )
                 }
             }
-            "fill" -> f.obj("fill")?.let { fill ->
-                val id = fill.str("id")
-                if (id == null || seenFills.put(id, Unit) == null) _fills.tryEmit(fill)
+            "fill" -> f.obj("fill")?.let { raw ->
+                val id = raw.str("id")
+                if (id == null || seenFills.put(id, Unit) == null) _fills.tryEmit(restShaped(raw, f))
             }
         }
+    }
+
+    /**
+     * A stream fill names things differently from GET /v1/fills (price / order_type / time, and the
+     * account on the frame, not in the fill). Fill in the REST names so one model reads both; without
+     * this every stream fill decoded with no price, type or account, and stop and liquidation alerts
+     * never fired.
+     */
+    private fun restShaped(fill: JsonObject, frame: JsonObject): JsonObject {
+        val accountId = fill.str("account_id") ?: frame.str("account_id")
+        val order = fill.str("order_id")?.let { id -> accountId?.let { _accounts.value[it]?.orders?.get(id) } }
+        val add = LinkedHashMap<String, JsonElement>()
+        fun put(k: String, v: JsonElement?) { if (v != null && k !in fill) add[k] = v }
+        fun s(v: String?) = v?.let { kotlinx.serialization.json.JsonPrimitive(it) }
+        put("account_id", s(accountId))
+        put("fill_price", fill["price"])
+        put("type", fill["order_type"] ?: s(order?.type))
+        put("settled_at", fill["time"] ?: frame["time"])
+        put("requested_at", fill["time"] ?: frame["time"])
+        put("provider", s(fill.str("market_id")?.substringBefore('|', "")?.ifBlank { null }))
+        // Not on the stream: the order if it is still known, else a fill that banked PnL reduced a position.
+        put("reduce_only", kotlinx.serialization.json.JsonPrimitive(order?.reduceOnly ?: ((fill.dbl("realized_pnl") ?: 0.0) != 0.0)))
+        return if (add.isEmpty()) fill else JsonObject(fill + add)
     }
 
     private fun applySnapshot(frame: JsonObject) {

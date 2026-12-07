@@ -86,6 +86,11 @@ class Prefs(private val secure: KvStore, private val plain: KvStore) {
         get() = plain.getString("asset_classes", "")!!
         set(v) = plain.edit().putString("asset_classes", v).apply()
 
+    /** Today's daily opens per market, kept across restarts: "<day start>|<open setting>" then "id=open" lines. */
+    var dayOpens: String
+        get() = plain.getString("day_opens", "")!!
+        set(v) = plain.edit().putString("day_opens", v).apply()
+
     var overviewSort: String
         get() = plain.getString("overview_sort", "vol:desc")!!
         set(v) = plain.edit().putString("overview_sort", v).apply()
@@ -179,6 +184,14 @@ class Prefs(private val secure: KvStore, private val plain: KvStore) {
      * Post only for limit orders: a limit at or through the book is refused instead of filling at
      * market. MFP has no post-only flag; it's leaving out marketable_limit_acknowledged.
      */
+    /** Market orders go out as a smart market order (see SmartMarket): small pieces, never past the candle. */
+    var smartMarket: Boolean
+        get() = plain.getBoolean("smart_market", false)
+        set(v) = plain.edit().putBoolean("smart_market", v).apply()
+    /** How many pieces a smart market order is cut into (fewer when the size is near the minimum). */
+    var smartPieces: Int
+        get() = plain.getInt("smart_pieces", 5)
+        set(v) = plain.edit().putInt("smart_pieces", v).apply()
     var postOnly: Boolean
         get() = plain.getBoolean("post_only", true)
         set(v) = plain.edit().putBoolean("post_only", v).apply()

@@ -121,11 +121,15 @@ fun OverviewScreen(repo: Repo, analysis: Boolean = false, onOpenMarket: (String)
         .filter { q.isBlank() || it.symbol.contains(q, true) }
         .let { list ->
             val (key, desc) = sort
+            // The opens arrive a few a second (MFP limits history requests). Until most of this list
+            // has one, rank everything on the feed's rolling 24h instead of leaving the list unsorted;
+            // still one measure for every row, never a mix.
+            val opensReady = list.count { (extras[it.marketId]?.dayOpen ?: 0.0) > 0 } >= list.size * 0.8
             val sel: (Market) -> Double? = { m ->
                 val s = stats[m.feedKey]
                 when (key) {
                     SortKey.NAME -> null
-                    SortKey.CHG -> sinceOpen(m)
+                    SortKey.CHG -> if (opensReady) sinceOpen(m) else s?.change24hPct
                     SortKey.H1 -> chg1h[m.marketId]
                     SortKey.WEEK -> extras[m.marketId]?.week
                     SortKey.VOL -> s?.dayNtlVlm
@@ -296,7 +300,7 @@ fun OverviewScreen(repo: Repo, analysis: Boolean = false, onOpenMarket: (String)
 
 @Composable
 private fun HeaderCell(label: String, modifier: Modifier, align: TextAlign = TextAlign.End, onClick: () -> Unit) {
-    Text(label, color = C.muted, fontSize = 10.sp, textAlign = align, maxLines = 1, modifier = modifier.clickable(onClick = onClick))
+    Text(label, color = C.muted, fontSize = 10.sp, textAlign = align, maxLines = 1, modifier = modifier.clickable(onClick = onClick).padding(vertical = 8.dp))
 }
 
 @Composable

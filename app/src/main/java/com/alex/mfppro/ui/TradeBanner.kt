@@ -64,7 +64,7 @@ fun BoxScope.TradeResultBanner(repo: Repo) {
     }
     LaunchedEffect(ev) {
         val e = ev ?: return@LaunchedEffect
-        delay(if (e.ok == false) 9_000 else 4_000)
+        delay(if (e.ok == false) 9_000 else if (e.status.startsWith("Smart")) 8_000 else 4_000)
         if (ev === e) ev = null
     }
     AnimatedVisibility(
@@ -91,7 +91,10 @@ fun BoxScope.TradeResultBanner(repo: Repo) {
                     modifier = Modifier.padding(top = 2.dp))
             }
             Spacer(Modifier.width(8.dp))
-            Icon(Icons.Filled.Close, "Dismiss", tint = C.muted, modifier = Modifier.size(18.dp))
+            // A smart market order still working: stop it after the piece in flight (what filled stays).
+            if (e.ok == null && e.status.startsWith("Smart")) Text("Stop", color = C.down, fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.clip(RoundedCornerShape(8.dp)).border(1.dp, C.down, RoundedCornerShape(8.dp)).clickable { repo.smart.stop(); ev = null }.padding(horizontal = 12.dp, vertical = 8.dp))
+            else Icon(Icons.Filled.Close, "Dismiss", tint = C.muted, modifier = Modifier.size(18.dp))
         }
     }
 }

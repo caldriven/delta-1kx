@@ -91,6 +91,13 @@ class Repo(val prefs: Prefs) {
         loadMarkets()
         _apiKey.value?.let { account.start(it) }
         trackPositionMarks()
+        // The daily open changes on the dot, whatever is on screen.
+        scope.launch {
+            while (isActive) {
+                delay((Opens.untilNextDay() + 300).coerceIn(1_000, 60_000))
+                if (rollDay()) loadOverviewExtras()
+            }
+        }
     }
 
     /** The app came on screen or left it (Android process lifecycle; desktop window shown or minimised). */
@@ -132,6 +139,23 @@ class Repo(val prefs: Prefs) {
             if (!page.hasMore || cursor == null) return out
         }
         return out
+    }
+
+    /** Smart market orders: several small IOC pieces that never pay past the candle. */
+    val smart by lazy { SmartMarket(this) }
+    fun smartMarket(label: String, rq: SmartRequest) = smart.start(label, rq)
+    internal fun smartEvent(what: String, ok: Boolean?, status: String, detail: String) {
+        _tradeEvents.tryEmit(TradeEvent(what, ok, status, detail))
+        if (ok != null) refreshRiskSoon()
+    }
+
+    /** The saved max slippage, kept inside what MFP accepts on [accountId] (its trading policy names a floor and a ceiling). */
+    fun slippageBps(accountId: String?): Double {
+        val b = accountId?.let { _policies.value[it]?.slippageToleranceBps }
+        val want = prefs.slippageBps.toDouble()
+        val lo = b?.min?.takeIf { it > 0 } ?: want
+        val hi = b?.max?.takeIf { it >= lo } ?: maxOf(want, lo)
+        return want.coerceIn(lo, hi)
     }
 
     private fun requireKey(): String? = _apiKey.value.also { if (it == null) _messages.tryEmit("Add an API key first") }
@@ -240,7 +264,7 @@ class Repo(val prefs: Prefs) {
         put("size", roundSize(p.size * 2, market(p.marketId)))
         put("leverage", p.leverage); put("margin_mode", p.marginMode)
         // MFP rejects target_position_id on market orders; the size alone flips the position.
-        put("slippage_tolerance_bps", prefs.slippageBps)
+        put("slippage_tolerance_bps", slippageBps(p.accountId))
         market.marks.value[p.feedKey]?.let { put("expected_price", it) }
     })
 
@@ -523,7 +547,8 @@ class Repo(val prefs: Prefs) {
         account.resync()
         market.refresh()
         loadMarkets(force = true)
-        extrasLoadedAt = 0; chg1hAtById.clear(); chg4hAt = 0
+        // The 1h bars are not dropped: a refetch of every market is minutes of MFP's history allowance.
+        extrasLoadedAt = 0; chg4hAt = 0
         policyAt.clear()
         startRiskRefresh()
         _refreshTick.update { it + 1 }
@@ -545,6 +570,17 @@ class Repo(val prefs: Prefs) {
         val away = if (backgroundAt > 0) System.currentTimeMillis() - backgroundAt else 0
         backgroundAt = 0
         // After a minute or more away the resume cursor and REST data are likely stale: start clean.
+        // With the monitor service the sockets stayed open and current the whole time: keep them (a new
+        // one costs a full snapshot and one of MFP's connection admissions) and only refresh the REST side.
+        rollDay()
+        if (monitoring) {
+            account.resume(fresh = away > BACKGROUND_GRACE_MS, keepHealthy = true)
+            market.resume(fresh = away > BACKGROUND_GRACE_MS, keepHealthy = true)
+            startRiskRefresh()
+            if (_markets.value.isEmpty()) loadMarkets()
+            if (away > STALE_AFTER_MS) _refreshTick.update { it + 1 }
+            return
+        }
         if (away > STALE_AFTER_MS) { refreshAll(); return }
         // Away past the grace period the sockets were closed (or the frozen process left them backed up):
         // open fresh ones. A shorter switch keeps them and just probes, so app switching doesn't burn
@@ -586,11 +622,11 @@ class Repo(val prefs: Prefs) {
     private var chg4hAt = 0L
     private var chg4hJob: Job? = null
     fun load4h() {
-        if (chg4hJob?.isActive == true || System.currentTimeMillis() - chg4hAt < 5 * 60_000) return
+        if (!_visible.value || chg4hJob?.isActive == true || System.currentTimeMillis() - chg4hAt < 5 * 60_000) return
         chg4hJob = scope.launch {
             chg4hAt = System.currentTimeMillis()
             for (m in _markets.value) launch {
-                val c = runCatching { market.candleHistory(m.provider, m.coin, "1h", 5) }.getOrNull().orEmpty()
+                val c = runCatching { market.candleHistory(m.provider, m.coin, "1h", 30) }.getOrNull().orEmpty()
                 if (c.size >= 4) {
                     val open = c[c.size - 4].o
                     if (open > 0) _chg4h.update { it + (m.marketId to (c.last().c / open - 1) * 100) }
@@ -599,23 +635,50 @@ class Repo(val prefs: Prefs) {
         }
     }
 
-    /** Rolling 1-hour change per market, from twelve 5-minute candles; refreshed every 2 min at most. */
+    /**
+     * Rolling 1-hour change per market: the live price against the 5-minute candle that opened an
+     * hour ago. The candles are fetched once every 15 minutes per market (MFP allows 30 history
+     * requests a minute, and the list holds over a hundred markets); between fetches the change
+     * is worked out again from the bars already here and the live price, at no cost.
+     */
     private val _chg1h = MutableStateFlow<Map<String, Double>>(emptyMap())
     val chg1h = _chg1h.asStateFlow()
     // Per market, so the scanner's short list doesn't hold back the full market list.
     private val chg1hAtById = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val bars5m = java.util.concurrent.ConcurrentHashMap<String, List<Candle>>()
+
+    private fun hourChange(m: Market, bars: List<Candle>): Double? {
+        val now = ServerClock.now()
+        // The bar that opened 55-60 minutes ago; gone from the list once the bars are that old.
+        val target = now - Math.floorMod(now, 300_000L) - 55 * 60_000L
+        val open = bars.firstOrNull { it.openTime == target }?.o?.takeIf { it > 0 } ?: return null
+        val last = market.stats.value[m.feedKey]?.markPx ?: market.marks.value[m.feedKey]
+            ?: bars.last().takeIf { now - it.openTime < 6 * 60_000 }?.c ?: return null
+        return (last / open - 1) * 100
+    }
+
     fun load1h(only: List<Market> = _markets.value) {
+        if (!_visible.value) return // screens keep their timers in the background; the history allowance is for what's on screen
         val now = System.currentTimeMillis()
-        val due = only.filter { now - (chg1hAtById[it.marketId] ?: 0L) >= 2 * 60_000 }
+        // Fresh numbers from the bars in hand; a market whose bars have aged out shows nothing rather than an old figure.
+        _chg1h.update { cur ->
+            val out = HashMap(cur)
+            for (m in only) { val b = bars5m[m.marketId] ?: continue; val v = hourChange(m, b); if (v != null) out[m.marketId] = v else out.remove(m.marketId) }
+            out
+        }
+        val vol = market.stats.value
+        val due = only.filter { now - (chg1hAtById[it.marketId] ?: 0L) >= 15 * 60_000 }.sortedByDescending { vol[it.feedKey]?.dayNtlVlm ?: 0.0 }
         if (due.isEmpty()) return
         due.forEach { chg1hAtById[it.marketId] = now }
         scope.launch {
+            // The day opens behind the default sort go first; both draw on the same 30 requests a minute.
+            extrasJob?.join()
             for (m in due) launch {
                 val c = runCatching { market.candleHistory(m.provider, m.coin, "5m", 13) }.getOrNull().orEmpty()
                 if (c.size >= 12) {
-                    val open = c[c.size - 12].o
-                    if (open > 0) _chg1h.update { it + (m.marketId to (c.last().c / open - 1) * 100) }
-                }
+                    bars5m[m.marketId] = c
+                    hourChange(m, c)?.let { v -> _chg1h.update { it + (m.marketId to v) } }
+                } else chg1hAtById.remove(m.marketId) // nothing came back: ask again on the next pass
             }
         }
     }
@@ -728,34 +791,100 @@ class Repo(val prefs: Prefs) {
 
     private val _classes = MutableStateFlow(AssetClasses.decode(prefs.assetClasses))
     val classes = _classes.asStateFlow()
-    private val _extras = MutableStateFlow<Map<String, MarketExtra>>(emptyMap())
+    private val _extras = MutableStateFlow(restoredOpens())
     val extras = _extras.asStateFlow()
     private var extrasLoadedAt = 0L
     private var extrasJob: Job? = null
+    /** The session (its start time) the day opens in [extras] belong to. */
+    @Volatile private var opensDay = Opens.dayStart()
+
+    /** The opens found earlier today, so "today" is right from the first frame after a restart. */
+    private fun restoredOpens(): Map<String, MarketExtra> {
+        val lines = prefs.dayOpens.split('\n')
+        if (lines.firstOrNull() != "${Opens.dayStart()}|${Opens.key}") return emptyMap()
+        return lines.drop(1).mapNotNull { l ->
+            val open = l.substringAfterLast('=', "").toDoubleOrNull()?.takeIf { it > 0 } ?: return@mapNotNull null
+            l.substringBeforeLast('=') to MarketExtra(dayOpen = open)
+        }.toMap()
+    }
+
+    private fun saveOpens() {
+        val day = opensDay
+        val rows = _extras.value.mapNotNull { (id, e) -> e.dayOpen?.takeIf { it > 0 }?.let { "$id=$it" } }
+        if (day == Opens.dayStart()) prefs.dayOpens = (listOf("$day|${Opens.key}") + rows).joinToString("\n")
+    }
+
+    /**
+     * A new session has started (00:00 UTC, or the open time set in Settings): the opens of the
+     * day before go at once instead of lingering until each market is reloaded, which at the
+     * history allowance takes minutes. Caught on the dot, a market with a live price opens at
+     * that price until its daily candle is read. True when the day changed.
+     */
+    @Synchronized private fun rollDay(): Boolean {
+        val day = Opens.dayStart()
+        if (opensDay == day) return false
+        val onTheDot = ServerClock.now() - day < 20_000
+        opensDay = day
+        extrasJob?.cancel(); extrasLoadedAt = 0
+        val byId = _markets.value.associateBy { it.marketId }
+        _extras.update { m ->
+            m.mapValues { (id, e) ->
+                e.copy(dayOpen = if (onTheDot) byId[id]?.let { market.freshMark(it.feedKey, 15_000) } else null)
+            }
+        }
+        saveOpens()
+        return true
+    }
 
     /** New daily open time: apply it and reload the opens behind every "today" change. */
     fun setDayOpen(zoneId: String, hour: Int) {
         prefs.dayOpenZone = zoneId; prefs.dayOpenHour = hour
         Opens.configure(zoneId, hour)
         extrasJob?.cancel(); extrasLoadedAt = 0
+        opensDay = Opens.dayStart()
+        _extras.update { m -> m.mapValues { it.value.copy(dayOpen = null) } }
         loadOverviewExtras()
     }
 
     /** Asset classes (cached), then 7-day change and 24h OI change for every market, every 15 min at most. */
     fun loadOverviewExtras() {
-        if (extrasJob?.isActive == true || ServerClock.now() - extrasLoadedAt < 15 * 60_000 &&
+        rollDay()
+        if (!_visible.value || extrasJob?.isActive == true || ServerClock.now() - extrasLoadedAt < 15 * 60_000 &&
             extrasLoadedAt >= Opens.dayStart()) return
+        val day = opensDay
         extrasJob = scope.launch {
             runCatching { AssetClasses.load(http) }.onSuccess {
                 if (it.isNotEmpty()) { _classes.value = it; prefs.assetClasses = AssetClasses.encode(it) }
             }
-            val list = _markets.value
+            // Busiest first: history requests are rationed (30 a minute), so the markets that matter fill in first.
+            val vol = market.stats.value
+            val list = _markets.value.sortedByDescending { vol[it.feedKey]?.dayNtlVlm ?: 0.0 }
+            // First the opens still missing, straight from the venue where it publishes candles (Binance: most
+            // of the list). That takes seconds; through MFP's rationed history the same list takes minutes, and
+            // until then those rows could only show the rolling 24h.
+            val missing = list.filter { (_extras.value[it.marketId]?.dayOpen ?: 0.0) <= 0 }
+            if (missing.isNotEmpty()) {
+                val fast = kotlinx.coroutines.sync.Semaphore(8)
+                kotlinx.coroutines.coroutineScope {
+                    for (m in missing) launch {
+                        fast.acquire()
+                        try {
+                            val open = runCatching { oiHistory.openAt(m.provider, m.coin, day) }.getOrNull() ?: return@launch
+                            if (day == opensDay) _extras.update { it + (m.marketId to (it[m.marketId] ?: MarketExtra()).copy(dayOpen = open)) }
+                        } finally { fast.release() }
+                    }
+                }
+                if (day == opensDay) saveOpens()
+            }
             val gate = kotlinx.coroutines.sync.Semaphore(4)
+            val done = java.util.concurrent.atomic.AtomicInteger()
             kotlinx.coroutines.coroutineScope {
                 for (m in list) launch {
                     gate.acquire()
                     try {
                         val oi = runCatching { oiHistory.change24h(m.provider, m.coin) }.getOrNull()
+                        // Shown straight away: it comes from the venue, not from MFP's rationed history.
+                        if (oi != null) _extras.update { it + (m.marketId to (it[m.marketId] ?: MarketExtra()).copy(oi24h = oi)) }
                         val days = market.candleHistory(m.provider, m.coin, "1d", 8)
                         // Custom open time: today's open from hourly candles (UTC days don't line up).
                         val hours = if (Opens.custom) runCatching { market.candleHistory(m.provider, m.coin, "1h", 30) }.getOrNull() else null
@@ -763,11 +892,21 @@ class Repo(val prefs: Prefs) {
                             val ref = if (days.size >= 8) days[days.size - 8].c else days.first().o
                             if (ref > 0) (days.last().c / ref - 1) * 100 else null
                         } else null
-                        _extras.update { it + (m.marketId to MarketExtra(week, oi, Opens.dayOpen(days, hours))) }
+                        // Answers that arrive after the day has turned belong to yesterday.
+                        if (day != opensDay) return@launch
+                        // A load that came back empty keeps what the last one found (always from today: see rollDay).
+                        _extras.update {
+                            val old = it[m.marketId]
+                            it + (m.marketId to MarketExtra(week ?: old?.week, oi ?: old?.oi24h, Opens.dayOpen(days, hours) ?: old?.dayOpen))
+                        }
+                        // Kept as they come in: a restart halfway through the load starts from these.
+                        if (done.incrementAndGet() % 10 == 0) saveOpens()
                     } finally { gate.release() }
                 }
             }
+            if (day != opensDay) return@launch
             extrasLoadedAt = ServerClock.now()
+            saveOpens()
         }
     }
 }

@@ -381,6 +381,9 @@ private fun FillsTable(repo: Repo) {
     val accounts by repo.account.accounts.collectAsState()
     var fills by remember { mutableStateOf<List<Fill>?>(null) }
     var bump by remember { mutableStateOf(0) }
+    // Click a row for every field of the fill and its order.
+    var detail by remember { mutableStateOf<Fill?>(null) }
+    detail?.let { d -> FillDetailDialog(repo, d) { detail = null } }
     LaunchedEffect(Unit) { repo.tradeEvents.collect { if (it.ok == true) bump++ } }
     LaunchedEffect(trade, bump) {
         val id = trade ?: return@LaunchedEffect
@@ -401,7 +404,7 @@ private fun FillsTable(repo: Repo) {
         items(list, key = { it.id }) { f ->
             val m = repo.market(f.marketId)
             val t = f.settledAt ?: f.requestedAt
-            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+            Row(Modifier.fillMaxWidth().pointerHoverIcon(PointerIcon.Hand).clickable { detail = f }.padding(horizontal = 12.dp, vertical = 4.dp)) {
                 Cell(dayTime.format(Instant.ofEpochMilli(t)), 1.2f, D.muted, TextAlign.Start)
                 Cell(f.symbol, 1f, align = TextAlign.Start)
                 Cell(f.side.uppercase(), 0.6f, if (f.side == "buy") D.up else D.down, TextAlign.Start)

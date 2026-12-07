@@ -101,7 +101,7 @@ fun Ticket(repo: Repo, m: Market, modifier: Modifier) {
                 if (crosses) put("marketable_limit_acknowledged", true)
             } else {
                 put("type", "market"); put("expected_price", ref)
-                put("slippage_tolerance_bps", repo.prefs.slippageBps)
+                put("slippage_tolerance_bps", repo.slippageBps(a.account.id))
             }
         }
         val run: suspend () -> Unit = {

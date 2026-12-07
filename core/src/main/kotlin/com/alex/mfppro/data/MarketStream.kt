@@ -3,6 +3,7 @@ package com.alex.mfppro.data
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -37,6 +38,11 @@ private const val FLUSH_MS = 100L
 private const val MAX_TRADES = 80
 private const val MAX_CANDLES = 1500
 private const val MAX_OI = 5000
+// candles.history: MFP allows 30 a minute per key. All requests / the share bulk loads may use.
+private const val HISTORY_PER_MIN = 27
+private const val HISTORY_BULK_PER_MIN = 21
+/** Completes a history request the server turned down for rate: wait and ask again. */
+private val RATE_LIMITED: JsonElement = kotlinx.serialization.json.JsonPrimitive("rate_limited")
 
 data class Sub(val channel: String, val provider: String, val coin: String, val interval: String? = null) {
     val feed get() = feedKey(provider, coin)
@@ -233,6 +239,8 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
     }
     fun probe() = scope.launch(serial) {
         val socket = ws ?: return@launch
+        // A socket still connecting has nothing to answer with yet; the silence check covers it.
+        if (!_live.value) return@launch
         probeAt = System.currentTimeMillis(); lastPingAt = probeAt
         socket.send("""{"op":"req","id":${nextId++},"method":"ping"}""")
     }
@@ -245,35 +253,134 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
     private val allSlots = Semaphore(4)
     private val bulkSlots = Semaphore(3)
 
-    /** One-off candle history (for overview stats), or empty if unavailable. */
-    suspend fun candleHistory(provider: String, coin: String, interval: String, limit: Int): List<Candle> =
-        bulkSlots.withPermit { allSlots.withPermit { requestHistory(provider, coin, interval, limit) } }.orEmpty()
+    // candles.history is also limited to 30 requests a minute per API key (burst 30), counted across
+    // every socket on the key. Stay a little under it (another device may share the key) and keep
+    // part of the minute back for the charts on screen, which bulk loads may not use.
+    private val historySent = ArrayDeque<Long>()
+    /** The server named a wait (retryAfterMs): nothing goes out before this. */
+    private var historyHoldUntil = 0L
+    private var rateLoggedAt = 0L
 
-    /** One history request over the socket; null when it failed or timed out (empty = no candles). */
-    private suspend fun requestHistory(provider: String, coin: String, interval: String, limit: Int): List<Candle>? {
-        val d = CompletableDeferred<JsonElement?>()
-        var sent = false
-        // Send once; retry only while the socket is down.
-        for (attempt in 0 until 20) {
-            sent = withContext(serial) {
-                val socket = ws?.takeIf { _live.value } ?: return@withContext false
-                val id = nextId++
-                oneShots[id] = d
-                socket.send(buildJsonObject {
-                    put("op", "req"); put("id", id); put("method", "candles.history")
-                    put("payload", buildJsonObject { put("provider", provider); put("symbol", coin); put("interval", interval); put("limit", limit) })
-                }.toString())
-                true
+    /** Wait for room in the per-minute budget, then take it. */
+    private suspend fun awaitHistoryBudget(bulk: Boolean) {
+        val limit = if (bulk) HISTORY_BULK_PER_MIN else HISTORY_PER_MIN
+        while (true) {
+            val wait = withContext(serial) {
+                val now = System.currentTimeMillis()
+                while (historySent.isNotEmpty() && now - historySent.first() >= 60_000) historySent.removeFirst()
+                val budgetWait = if (historySent.size < limit) 0L else historySent[historySent.size - limit] + 60_000 - now
+                val w = maxOf(budgetWait, historyHoldUntil - now)
+                if (w <= 0) historySent.addLast(now)
+                w
             }
-            if (sent) break
-            delay(500)
+            if (wait <= 0) return
+            delay(wait + 20)
         }
-        if (!sent) return null
-        val res = withTimeoutOrNull(10_000) { d.await() } as? JsonArray ?: return null
-        return res.mapNotNull { e ->
-            val c = e as? JsonObject ?: return@mapNotNull null
-            Candle(c.long("openTime") ?: return@mapNotNull null, c.dbl("open") ?: 0.0, c.dbl("high") ?: 0.0, c.dbl("low") ?: 0.0, c.dbl("close") ?: 0.0, c.dbl("volume") ?: 0.0)
-        }.sortedBy { it.openTime }
+    }
+
+    private class Cached(val at: Long, val candles: List<Candle>)
+    private val historyCache = java.util.concurrent.ConcurrentHashMap<String, Cached>()
+    private val historyInFlight = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<List<Candle>?>>()
+
+    /**
+     * A cached answer is good for [cacheMs], but never across the start of a new bar, and only a
+     * minute when its last bar is not the running one. Otherwise the reload right after 00:00 UTC
+     * got the candles fetched before midnight back, and "today" kept measuring from the old day.
+     */
+    private fun current(c: Cached, interval: String): Boolean {
+        val ms = intervalMs(interval) ?: 86_400_000L
+        val now = ServerClock.now()
+        val at = c.at + ServerClock.offset
+        val bar = Math.floorDiv(now, ms)
+        if (Math.floorDiv(at, ms) != bar) return false
+        val hasRunningBar = (c.candles.lastOrNull()?.openTime ?: 0L) >= bar * ms
+        return now - at < if (hasRunningBar) cacheMs(interval) else 60_000L
+    }
+
+    /** When each market's stats last carried a price, for [freshMark]. */
+    private val statsPxAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /** The stats price for [feedKey] if it arrived within [maxAgeMs]; null when it may be stale. */
+    fun freshMark(feedKey: String, maxAgeMs: Long): Double? {
+        if (!_live.value || System.currentTimeMillis() - (statsPxAt[feedKey] ?: 0L) > maxAgeMs) return null
+        return _stats.value[feedKey]?.markPx?.takeIf { it > 0 }
+    }
+
+    /** How long a one-off history answer is reused: about a fifth of a bar, between 1 and 15 minutes. */
+    private fun cacheMs(interval: String) = ((intervalMs(interval) ?: 86_400_000L) / 5).coerceIn(60_000L, 900_000L)
+
+    /**
+     * One-off candle history (overview stats, scanners), or empty if unavailable. Answers are
+     * reused for a while and identical requests share one call: the overview, the picker and a
+     * manual refresh all ask for the same bars, and the server allows 30 requests a minute.
+     */
+    suspend fun candleHistory(provider: String, coin: String, interval: String, limit: Int): List<Candle> {
+        val key = "$provider|$coin|$interval|$limit"
+        historyCache[key]?.let { if (current(it, interval)) return it.candles }
+        val fresh = scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            try {
+                bulkSlots.withPermit { requestHistory(provider, coin, interval, limit, bulk = true) }
+                    ?.also { if (it.isNotEmpty()) historyCache[key] = Cached(System.currentTimeMillis(), it) }
+            } finally { historyInFlight.remove(key) }
+        }
+        val running = historyInFlight.putIfAbsent(key, fresh)
+        if (running != null) fresh.cancel()
+        return (running ?: fresh).await().orEmpty()
+    }
+
+    /**
+     * One history request over the socket; null when it failed or timed out (empty = no candles).
+     * Waits for the per-minute budget first, and when the server still says "rate limit" waits
+     * the time it names and asks again instead of giving up.
+     */
+    private suspend fun requestHistory(provider: String, coin: String, interval: String, limit: Int, bulk: Boolean = false, startTime: Long? = null): List<Candle>? {
+        for (round in 0 until 4) {
+            awaitHistoryBudget(bulk)
+            val d = CompletableDeferred<JsonElement?>()
+            var sent = false
+            // Send once; retry only while the socket is down.
+            for (attempt in 0 until 20) {
+                sent = allSlots.withPermit {
+                    val ok = withContext(serial) {
+                        val socket = ws?.takeIf { _live.value } ?: return@withContext false
+                        val id = nextId++
+                        oneShots[id] = d
+                        socket.send(buildJsonObject {
+                            put("op", "req"); put("id", id); put("method", "candles.history")
+                            put("payload", buildJsonObject { put("provider", provider); put("symbol", coin); put("interval", interval); put("limit", limit); startTime?.let { put("startTime", it) } })
+                        }.toString())
+                        true
+                    }
+                    // The slot is held until the answer is in: the server runs 4 at a time.
+                    if (ok && withTimeoutOrNull(10_000) { d.await(); true } == null) d.complete(null)
+                    ok
+                }
+                if (sent) break
+                delay(500)
+            }
+            if (!sent) return null
+            val res = d.await()
+            if (res === RATE_LIMITED) continue
+            val arr = res as? JsonArray ?: return null
+            return arr.mapNotNull { e ->
+                val c = e as? JsonObject ?: return@mapNotNull null
+                Candle(c.long("openTime") ?: return@mapNotNull null, c.dbl("open") ?: 0.0, c.dbl("high") ?: 0.0, c.dbl("low") ?: 0.0, c.dbl("close") ?: 0.0, c.dbl("volume") ?: 0.0)
+            }.sortedBy { it.openTime }
+        }
+        return null
+    }
+
+    /** A history request was turned down: remember the wait the server names, if any. */
+    private fun historyRefused(f: JsonObject, text: String) {
+        val wait = f.obj("error")?.long("retryAfterMs")
+        val now = System.currentTimeMillis()
+        if (wait != null) {
+            // Over the per-minute limit (other sockets on the key count too): hold every history
+            // request for that long; the asker then tries again.
+            historyHoldUntil = maxOf(historyHoldUntil, now + wait.coerceIn(0, 60_000) + 50)
+            if (now - rateLoggedAt > 10_000) { rateLoggedAt = now; Log.w(TAG, "history rate limited, waiting ${wait}ms") }
+        } else Log.w(TAG, "request failed: $text")
+        f.long("id")?.toInt()?.let { oneShots.remove(it)?.complete(if (wait != null) RATE_LIMITED else null) }
     }
 
     fun reconnect() = scope.launch(serial) { if (!paused && refs.isNotEmpty()) { attempt = 0; connect() } }
@@ -301,9 +408,20 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
             val key = candleKey(sub.provider, sub.coin, sub.interval)
             historyJobs.remove(key)?.cancel()
             auditAt.remove(key); mismatchSince.remove(key)
-            if (candlesBuf.remove(key) != null) dirtyCandles += key
+            val bars = candlesBuf.remove(key)
+            if (bars != null) {
+                dirtyCandles += key
+                // Kept for a while: coming back to this chart shows them at once and loads only what is missing.
+                if (bars.size >= 100) {
+                    parked.remove(key); parked[key] = bars
+                    while (parked.size > 16) parked.remove(parked.keys.first())
+                }
+            }
         }
     }
+
+    /** Bars of charts that were closed, newest last, for an instant return (see [loadChartHistory]). */
+    private val parked = LinkedHashMap<String, TreeMap<Long, Candle>>()
 
     /** [still] is checked on the stream thread: a pause that lost a race with resume does nothing. */
     fun pause(still: () -> Boolean = { true }) = scope.launch(serial) {
@@ -317,14 +435,15 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
     }
 
     /** Back in the foreground. [fresh] replaces the socket: after a while away its data is stale or backed up. */
-    fun resume(fresh: Boolean = false) = scope.launch(serial) {
+    fun resume(fresh: Boolean = false, keepHealthy: Boolean = false) = scope.launch(serial) {
         paused = false
         // A refusal may have been passing (a revoked-then-restored key, a CDN hiccup): try once more on return.
         _blocked.value = null
         // A socket that went quiet while the app was frozen is reconnected now rather than
         // after the probe times out, so the screen isn't showing old prices for seconds.
         val stale = System.currentTimeMillis() - lastFrameAt > 8_000
-        if (refs.isNotEmpty() && (ws == null || stale || fresh)) { attempt = 0; connect() } else if (ws != null) probe()
+        val healthy = ws != null && _live.value && !stale
+        if (refs.isNotEmpty() && (ws == null || stale || (fresh && !(keepHealthy && healthy)))) { attempt = 0; connect() } else if (ws != null) probe()
     }
 
     /**
@@ -368,6 +487,9 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         else { ws?.cancel(); draining?.cancel(); draining = null; drainJob?.cancel() }
         val myGen = gen
         lastFrameAt = now
+        probeAt = 0
+        // The old socket's books are a picture of the past: nothing is priced off them while the new one loads.
+        if (!keepOld && booksBuf.isNotEmpty()) { booksBuf.clear(); bookMidAt.clear(); dirty += "books" }
         // IDs and sub mappings belong to one connection. On a drain the old socket still answers the
         // requests it was sent (ids keep counting up, so they never clash with the new socket's).
         activeIds.clear(); idToSub.clear(); rejected.clear()
@@ -418,10 +540,12 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
                 // A refused upgrade carries {"error":{"code","message"}} like the REST API.
                 val err = response?.let { r -> runCatching { r.body?.string() }.getOrNull() }
                     ?.let { runCatching { restJson.parseToJsonElement(it).jsonObject.obj("error")?.str("code") }.getOrNull() }
-                Log.w(TAG, "failure ${response?.code ?: ""} ${err ?: ""}: ${t.message}")
                 scope.launch(serial) {
                     if (webSocket === draining) draining = null
-                    else if (myGen == gen) onDrop(response, null, err)
+                    else if (myGen == gen) {
+                        Log.w(TAG, "failure ${response?.code ?: ""} ${err ?: ""}: ${t.message}")
+                        onDrop(response, null, err)
+                    }
                 }
             }
         })
@@ -442,7 +566,7 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         when (f.str("op")) {
             "events" -> f.arr("events").forEach { (it as? JsonObject)?.let(::onEvent) }
             "res" -> f.long("id")?.toInt()?.let { id -> pingSent.remove(id); oneShots.remove(id)?.complete(f["result"]) }
-            "err" -> f.long("id")?.toInt()?.let { oneShots.remove(it)?.complete(null) }
+            "err" -> historyRefused(f, text)
         }
     }
 
@@ -509,21 +633,32 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         val key = candleKey(sub.provider, sub.coin, iv)
         // Bars from before a pause would draw a wrong chart until the history lands: show none instead.
         val ms = intervalMs(iv)
-        val last = candlesBuf[key]?.lastEntry()?.value
-        if (last != null && ms != null && System.currentTimeMillis() - last.openTime > 2 * ms) {
+        // Published at once, not on the next 100 ms tick: the chart is on screen waiting for them.
+        if (key !in candlesBuf) parked.remove(key)?.let { candlesBuf[key] = it; dirtyCandles += key; flush() }
+        val have = candlesBuf[key]
+        val last = have?.lastEntry()?.value
+        // Plenty of bars in hand and under 400 behind: keep them on screen and ask only for the bars
+        // since the last one (MFP: "backfill only the candles you are missing"). The answer is small
+        // and quick, where a fresh 500 bars every time left the chart blank while it loaded.
+        val from = if (have != null && last != null && ms != null && have.size >= 100 && System.currentTimeMillis() - last.openTime < 400 * ms) last.openTime - 2 * ms else null
+        if (from == null && last != null && ms != null && System.currentTimeMillis() - last.openTime > 2 * ms) {
             candlesBuf.remove(key); dirtyCandles += key
         }
         historyJobs[key]?.cancel()
         historyJobs[key] = scope.launch {
+            var landed = false
             for (attempt in 0 until 6) {
-                val list = allSlots.withPermit { requestHistory(sub.provider, sub.coin, iv, 500) }
+                val list = requestHistory(sub.provider, sub.coin, iv, 500, startTime = from)
                 if (list != null) {
-                    withContext(serial) { if (sub in refs) mergeHistory(key, list) }
+                    withContext(serial) { if (sub in refs) { if (from != null) mergeTail(key, list) else mergeHistory(key, list) } }
+                    landed = true
                     break
                 }
                 delay(1_000L * (attempt + 1))
             }
             withContext(serial) {
+                // The gap could not be filled: bars with a hole in them are worse than none. The audit loads the lot.
+                if (!landed && from != null && sub in refs) { candlesBuf.remove(key); dirtyCandles += key }
                 val now = System.currentTimeMillis()
                 // Still behind after a fresh load: the market is quiet or shut, so look again much later.
                 val l = candlesBuf[key]?.lastEntry()?.value
@@ -540,6 +675,16 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         val lastT = list.last().openTime
         // The forming bar may already have newer live updates than the snapshot; keep those.
         for (c in list) if (c.openTime < lastT || c.openTime !in map) map[c.openTime] = c
+        dirtyCandles += key
+    }
+
+    /** Bars since the last one held: laid over the end of the series, older bars untouched. */
+    private fun mergeTail(key: String, list: List<Candle>) {
+        if (list.isEmpty()) return
+        val map = candlesBuf.getOrPut(key) { TreeMap() }
+        val lastT = list.last().openTime
+        for (c in list) if (c.openTime < lastT || c.openTime !in map) map[c.openTime] = c
+        while (map.size > MAX_CANDLES) map.pollFirstEntry()
         dirtyCandles += key
     }
 
@@ -607,10 +752,7 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
                 if (sub != null) { activeIds.remove(sub); rejected[sub] = why }
                 Log.w(TAG, "subscription refused ${sub?.channel ?: ""} ${sub?.feed ?: ""}: $why")
             }
-            "err" -> {
-                f.long("id")?.toInt()?.let { oneShots.remove(it)?.complete(null) }
-                Log.w(TAG, "request failed: $text")
-            }
+            "err" -> historyRefused(f, text)
         }
     }
 
@@ -658,6 +800,7 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
             }
             "marketStats" -> {
                 val old = statsBuf[key] ?: Stats()
+                if (e.dbl("markPx") != null) statsPxAt[key] = System.currentTimeMillis()
                 fun d(k: String, prev: Double?) = if (!e.containsKey(k)) prev else if (e[k] is JsonNull) null else e.dbl(k)
                 val s = Stats(
                     markPx = d("markPx", old.markPx),

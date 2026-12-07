@@ -106,6 +106,7 @@ fun QuickTrade(repo: Repo, market: Market, draft: LimitDraft) {
     val presets = (1..4).map { maxLev * it / 4.0 }
     var buySide by remember { mutableStateOf(true) }
     var reduceOnly by remember { mutableStateOf(false) }
+    var postOnly by remember { mutableStateOf(repo.prefs.postOnly) }
     var busy by remember { mutableStateOf(false) }
     var ask by remember { mutableStateOf<Triple<String, String, suspend () -> Unit>?>(null) }
 
@@ -155,12 +156,14 @@ fun QuickTrade(repo: Repo, market: Market, draft: LimitDraft) {
         // A limit at or through the touch fills straight away; the server wants that acknowledged.
         val crosses = limitPx != null && (if (buy) limitPx >= (book?.asks?.firstOrNull()?.px ?: Double.MAX_VALUE) else limitPx <= (book?.bids?.firstOrNull()?.px ?: 0.0))
         // Post only (set in the order panel): a crossing limit is refused here rather than filled at market.
-        if (crosses && repo.prefs.postOnly) {
-            repo.postMessage("Post only: the limit crosses the book. Move it past the ${if (buy) "ask" else "bid"}, or turn post only off in the order panel")
+        if (crosses && postOnly) {
+            repo.postMessage("Post only: the limit crosses the book. Move it past the ${if (buy) "ask" else "bid"}, or tap Post beside the price to turn it off")
             return
         }
+        val smart = limitPx == null && repo.prefs.smartMarket
         val run: suspend () -> Unit = {
-            repo.placeOrder("$word ${market.symbol}", buildJsonObject {
+            if (smart) repo.smartMarket("Smart $word ${market.symbol}", com.alex.mfppro.data.SmartRequest(acc.account.id, market, buy, size, lev, marginMode, reduceOnly))
+            else repo.placeOrder("$word ${market.symbol}", buildJsonObject {
                 put("client_order_id", "mfppro-" + UUID.randomUUID().toString().take(13))
                 put("account_id", acc.account.id); put("market_id", market.marketId)
                 put("side", if (buy) "buy" else "sell"); put("size", size)
@@ -171,13 +174,13 @@ fun QuickTrade(repo: Repo, market: Market, draft: LimitDraft) {
                     if (crosses) put("marketable_limit_acknowledged", true)
                 } else {
                     put("type", "market"); put("expected_price", px)
-                    put("slippage_tolerance_bps", repo.prefs.slippageBps)
+                    put("slippage_tolerance_bps", repo.slippageBps(acc.account.id))
                 }
             })
         }
         // How far price can move against this position before the account hits its floor.
         val breachMove = riskOf(acc, marks).room?.takeIf { usd > 0 }?.let { it / usd * 100 }
-        val detail = (if (limitPx != null) "Limit ${if (buy) "buy" else "sell"} at ${fmtPrice(limitPx)}" + (if (crosses) " (crosses the book: fills now)" else if (repo.prefs.postOnly) " · post only" else "") else "Market ${if (buy) "buy" else "sell"}") +
+        val detail = (if (limitPx != null) "Limit ${if (buy) "buy" else "sell"} at ${fmtPrice(limitPx)}" + (if (crosses) " (crosses the book: fills now)" else if (postOnly) " · post only" else "") else "${if (smart) "Smart market" else "Market"} ${if (buy) "buy" else "sell"}") +
             " ${market.symbol} ≈ ${fmtUsd(usd)} at ${lev}x ${if (cross) "cross" else "isolated"} (margin ≈ ${fmtUsd(usd / lev)})" +
             (if (reduceOnly) ", reduce only" else "") + " on ${accountName(acc)}." +
             (if (!reduceOnly && breachMove != null) String.format(Locale.US, "\nA %.2f%% move against it reaches your drawdown floor.", breachMove) else "")
@@ -225,6 +228,11 @@ fun QuickTrade(repo: Repo, market: Market, draft: LimitDraft) {
                         repo.prefs.setPriceDecimals(market.marketId, draft.decimals)
                         p?.let { draft.price = draft.snap(it, market) }
                     }.wrapContentHeight(Alignment.CenterVertically).padding(horizontal = 10.dp))
+            Spacer(Modifier.width(6.dp))
+            // Post only (shared with the order panel): on, a limit that crosses the book is refused instead of filling at market.
+            Text("Post", style = num.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = if (postOnly) C.accent else C.muted),
+                modifier = Modifier.height(28.dp).clip(RoundedCornerShape(8.dp)).background(C.panel2).border(1.dp, if (postOnly) C.accent else C.line, RoundedCornerShape(8.dp))
+                    .clickable { postOnly = !postOnly; repo.prefs.postOnly = postOnly }.wrapContentHeight(Alignment.CenterVertically).padding(horizontal = 10.dp))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             val buy = buySide
@@ -235,7 +243,7 @@ fun QuickTrade(repo: Repo, market: Market, draft: LimitDraft) {
                 // What's left open after this reduce decides where the floors are.
                 val net = heldSigned * (1 - f)
                 QuickBtn(
-                    if (f >= 1.0) "All" else "${(f * 100).toInt()}%", "$" + fmtCompact(size * (px ?: held.entryPrice)),
+                    "${(f * 100).toInt()}%", "$" + fmtCompact(size * (px ?: held.entryPrice)),
                     sn?.dailyRoom?.let { floorPrice(px, net, it) }, sn?.ddRoom?.let { floorPrice(px, net, it) }, sn?.floorsSame == true, px,
                     if (buy) C.up else C.down, enabled = !busy && sideOk(buy), modifier = Modifier.weight(1f),
                     empty = if (f >= 1.0) "flat after" else "no floor in reach",
@@ -336,7 +344,7 @@ private fun QuickBtn(title: String, value: String, dll: Double?, dd: Double?, sa
         val near = if (same && dll != null) "LL" to dll
             else listOfNotNull(dll?.let { "DLL" to it }, dd?.let { "MLL" to it }).minByOrNull { kotlin.math.abs(it.second - (ref ?: it.second)) }
         // The floor is already rounded to a coarse step: show it without trailing zeros (3.235, not 3.23500).
-        Text(near?.let { (k, v) -> "$k " + fmtPrice(safeFloor(v, ref)).let { t -> if ('.' in t) t.trimEnd('0').trimEnd('.') else t } } ?: empty, style = num.copy(fontSize = 9.sp, color = if (near != null) C.down else C.muted), maxLines = 1)
+        Text(near?.let { (k, v) -> "$k " + fmtPrice(safeFloor(v, ref)).let { t -> if ('.' in t) t.trimEnd('0').trimEnd('.') else t } } ?: empty, style = num.copy(fontSize = 11.sp, color = if (near != null) C.down else C.muted), maxLines = 1)
     }
 }
 
