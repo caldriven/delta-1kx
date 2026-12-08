@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.automirrored.filled.CompareArrows
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -54,7 +55,11 @@ import com.alex.mfppro.data.Market
 import com.alex.mfppro.data.Repo
 import com.alex.mfppro.data.Sub
 
-private enum class SortKey(val label: String) { VOL("Volume"), CHG("Day"), H1("1h"), WEEK("7d"), OI("OI"), OIC("OI 24h"), FUND("Funding"), NAME("Name") }
+/** Tabs for watchlists are keyed "list:<id>", beside All and the asset classes. */
+private const val LIST_TAB = "list:"
+
+/** MINE: a watchlist's own order (only offered on a list tab). */
+private enum class SortKey(val label: String) { MINE("My order"), VOL("Volume"), CHG("Day"), H1("1h"), WEEK("7d"), OI("OI"), OIC("OI 24h"), FUND("Funding"), NAME("Name") }
 
 /** Where the market list was, so opening a chart and coming back lands on the same rows. */
 private object ListMemory {
@@ -65,7 +70,11 @@ private object ListMemory {
     var offset = 0
 }
 
-/** Sortable market overview: every MFP market with 24h (from the UTC open) and 7d change, OI, OI change and funding. */
+/**
+ * Sortable market overview: every MFP market with 24h (from the UTC open) and 7d change, OI, OI change
+ * and funding. Watchlists sit as tabs before the asset classes; long-press a market to add it to one.
+ */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun OverviewScreen(repo: Repo, analysis: Boolean = false, onOpenMarket: (String) -> Unit) {
     val markets by repo.markets.collectAsStateWithLifecycle()
@@ -110,17 +119,25 @@ fun OverviewScreen(repo: Repo, analysis: Boolean = false, onOpenMarket: (String)
         val open = extras[m.marketId]?.dayOpen
         if (px != null && open != null && open > 0) (px / open - 1) * 100 else stats[m.feedKey]?.change24hPct
     }
-    val classList = listOf("All") + markets.map(classOf).distinct().sortedBy {
+    val lists = Lists.of(repo)
+    val classList = listOf("All") + lists.map { LIST_TAB + it.id } + markets.map(classOf).distinct().sortedBy {
         listOf("Crypto", "Stocks", "Indices", "Commodities", "FX", "Forex").indexOf(it).let { i -> if (i < 0) 99 else i }
     }
     // A saved class that no longer exists would leave the list empty.
     val activeCls = if (cls in classList) cls else "All"
+    val listTab = activeCls.takeIf { it.startsWith(LIST_TAB) }?.removePrefix(LIST_TAB)
+    val listIds = listTab?.let { id -> lists.firstOrNull { it.id == id }?.ids }.orEmpty()
+    val tabLabel = { key: String -> if (key.startsWith(LIST_TAB)) lists.firstOrNull { LIST_TAB + it.id == key }?.let(Lists::label) ?: key else key }
+    // "My order" only means something on a list tab; elsewhere it falls back to volume.
+    val eff = if (sort.first == SortKey.MINE && listTab == null) SortKey.VOL to true else sort
+    var adding by remember { mutableStateOf<Market?>(null) }
+    var editing by remember { mutableStateOf(false) }
     val q = query.trim()
     val live = markets
-        .filter { activeCls == "All" || classOf(it) == activeCls }
+        .filter { activeCls == "All" || (if (listTab != null) it.marketId in listIds else classOf(it) == activeCls) }
         .filter { q.isBlank() || it.symbol.contains(q, true) }
         .let { list ->
-            val (key, desc) = sort
+            val (key, desc) = eff
             // The opens arrive a few a second (MFP limits history requests). Until most of this list
             // has one, rank everything on the feed's rolling 24h instead of leaving the list unsorted;
             // still one measure for every row, never a mix.
@@ -128,7 +145,7 @@ fun OverviewScreen(repo: Repo, analysis: Boolean = false, onOpenMarket: (String)
             val sel: (Market) -> Double? = { m ->
                 val s = stats[m.feedKey]
                 when (key) {
-                    SortKey.NAME -> null
+                    SortKey.MINE, SortKey.NAME -> null
                     SortKey.CHG -> if (opensReady) sinceOpen(m) else s?.change24hPct
                     SortKey.H1 -> chg1h[m.marketId]
                     SortKey.WEEK -> extras[m.marketId]?.week
@@ -138,7 +155,8 @@ fun OverviewScreen(repo: Repo, analysis: Boolean = false, onOpenMarket: (String)
                     SortKey.FUND -> s?.fundingRate
                 }
             }
-            if (key == SortKey.NAME) (if (desc) list.sortedByDescending { it.symbol } else list.sortedBy { it.symbol })
+            if (key == SortKey.MINE) list.sortedBy { listIds.indexOf(it.marketId) }.let { if (desc) it else it.reversed() }
+            else if (key == SortKey.NAME) (if (desc) list.sortedByDescending { it.symbol } else list.sortedBy { it.symbol })
             else {
                 // Markets without a value sink to the bottom either way.
                 val (has, none) = list.partition { sel(it) != null }
@@ -218,31 +236,43 @@ fun OverviewScreen(repo: Repo, analysis: Boolean = false, onOpenMarket: (String)
         androidx.compose.animation.AnimatedVisibility(searching) {
             AppInput("", query, { query = it }, Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 2.dp), placeholder = "Search ticker")
         }
-        // Asset classes as underlined text tabs.
-        LazyRow(contentPadding = PaddingValues(horizontal = 8.dp), modifier = Modifier.padding(top = 4.dp)) {
+        // Watchlists, then asset classes, as underlined text tabs; "Lists" at the end edits them.
+        LazyRow(contentPadding = PaddingValues(horizontal = 8.dp), modifier = Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             items(classList) { c ->
                 val on = c == activeCls
-                val n = if (c == "All") markets.size else markets.count { classOf(it) == c }
+                val n = when {
+                    c == "All" -> markets.size
+                    c.startsWith(LIST_TAB) -> lists.firstOrNull { LIST_TAB + it.id == c }?.ids?.count { id -> markets.any { it.marketId == id } } ?: 0
+                    else -> markets.count { classOf(it) == c }
+                }
                 Column(
-                    Modifier.clip(RoundedCornerShape(6.dp)).clickable { cls = c; repo.prefs.overviewClass = c }.padding(horizontal = 8.dp, vertical = 6.dp),
+                    Modifier.clip(RoundedCornerShape(6.dp)).clickable {
+                        cls = c; repo.prefs.overviewClass = c
+                        // A list opens in its own order; a class keeps the chosen sort.
+                        if (c.startsWith(LIST_TAB)) sort = SortKey.MINE to true
+                    }.padding(horizontal = 8.dp, vertical = 6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(c, color = if (on) C.text else C.muted, fontSize = 13.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
+                        Text(tabLabel(c), color = if (on) C.text else C.muted, fontSize = 13.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
                         Text(" $n", style = num.copy(fontSize = 10.sp, color = C.muted))
                     }
                     Box(Modifier.padding(top = 4.dp).width(22.dp).height(2.dp).clip(CircleShape).background(if (on) C.accent else Color.Transparent))
                 }
+            }
+            item {
+                Text("✎ Lists", color = C.accent, fontSize = 13.sp,
+                    modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable { editing = true }.padding(horizontal = 8.dp, vertical = 6.dp).padding(bottom = 6.dp))
             }
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(C.line))
         // Sort: plain text tokens; tap the active one again to flip direction.
         LazyRow(contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
             item { Text("Sort", color = C.muted, fontSize = 11.sp, modifier = Modifier.padding(end = 4.dp)) }
-            items(SortKey.entries) { k ->
-                val on = sort.first == k
+            items(SortKey.entries.filter { it != SortKey.MINE || listTab != null }) { k ->
+                val on = eff.first == k
                 Text(
-                    k.label + if (on) (if (sort.second) " ↓" else " ↑") else "",
+                    k.label + if (on && k != SortKey.MINE) (if (eff.second) " ↓" else " ↑") else "",
                     fontSize = 12.sp, color = if (on) C.accent else C.text.copy(alpha = 0.75f), fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
                     modifier = Modifier.clip(RoundedCornerShape(6.dp)).background(if (on) C.accent.copy(alpha = 0.12f) else Color.Transparent)
                         .clickable { setSort(k) }.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -258,6 +288,13 @@ fun OverviewScreen(repo: Repo, analysis: Boolean = false, onOpenMarket: (String)
             HeaderCell("7d", Modifier.width(48.dp)) { setSort(SortKey.WEEK) }
             HeaderCell(if (fundingCol) "Funding" else "OI 24h", Modifier.width(54.dp)) { setSort(if (fundingCol) SortKey.FUND else SortKey.OIC) }
         }
+        if (listTab != null && rows.isEmpty() && q.isBlank()) Text(
+            if (listTab == com.alex.mfppro.data.WatchList.FAV) "No favourites yet. Tap ☆ beside a market to add it, or long-press any market to add it to a list."
+            else "This list is empty. Long-press any market (in All or a class tab) and pick this list.",
+            color = C.muted, fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(16.dp),
+        )
+        adding?.let { m -> AddToListSheet(repo, m) { adding = null } }
+        if (editing) WatchlistsSheet(repo) { editing = false }
         LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = 12.dp)) {
             // Not keyed: after a re-sort the list stays at the same index (the top), not on the old first row.
             items(rows) { m ->
@@ -265,9 +302,11 @@ fun OverviewScreen(repo: Repo, analysis: Boolean = false, onOpenMarket: (String)
                 val x = extras[m.marketId]
                 val chg = dayChg(m)
                 Row(
-                    Modifier.fillMaxWidth().clickable { onOpenMarket(m.marketId) }.padding(horizontal = 14.dp, vertical = 8.dp),
+                    Modifier.fillMaxWidth().combinedClickable(onLongClick = { adding = m }) { onOpenMarket(m.marketId) }.padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    FavStar(repo, m.marketId, 16.dp)
+                    Spacer(Modifier.width(2.dp))
                     MarketLogo(m, classOf(m), 30.dp)
                     Spacer(Modifier.width(9.dp))
                     Column(Modifier.weight(1f)) {

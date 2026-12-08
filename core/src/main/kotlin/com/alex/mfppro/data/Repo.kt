@@ -30,16 +30,35 @@ private const val TAG = "Repo"
 fun roundSize(size: Double, m: Market?): Double =
     BigDecimal.valueOf(size).setScale(m?.sizeDecimals ?: 6, RoundingMode.DOWN).toDouble()
 private const val BACKGROUND_GRACE_MS = 20_000L
-/** Risk snapshot (floors, margin) of an account holding positions or orders; [RISK_NEAR_MS] when close to a loss limit. */
-private const val RISK_REFRESH_MS = 60_000L
-private const val RISK_NEAR_MS = 15_000L
+/**
+ * Risk snapshot (floors, margin) of an account holding positions or orders; [RISK_NEAR_MS] when close to a loss limit.
+ * Equity is worked out locally from balance and live marks: these reads only move the floors (daily reset, trailing drawdown).
+ */
+private const val RISK_REFRESH_MS = 5 * 60_000L
+private const val RISK_NEAR_MS = 150_000L
 /** An account with less than this share of its loss allowance left is polled at [RISK_NEAR_MS]. */
 private const val RISK_NEAR_ROOM = 0.25
 /** Risk snapshot of an active account with nothing open: its balance only moves through fills. */
-private const val RISK_IDLE_MS = 5 * 60_000L
+private const val RISK_IDLE_MS = 30 * 60_000L
 /** REST cross-check of positions and orders: a safety net under the account stream. */
-private const val CROSS_CHECK_MS = 5 * 60_000L
+private const val CROSS_CHECK_MS = 30 * 60_000L
+/**
+ * Least time between background rounds that send GETs. MFP allows 120 authenticated GETs an hour per user,
+ * shared by every key and device; each device keeps 55, and the user's own reads (fills, journal, ticket) need most.
+ */
+private const val RISK_GAP_MS = 150_000L
+/** The first rounds after process start come this close together, so a cold start fills in quickly. */
+private const val RISK_START_GAP_MS = 10_000L
+private const val RISK_START_ROUNDS = 4
+/** Trading policy: accounts in play, then the rest. A failed fetch is tried again after [POLICY_RETRY_MS]. */
+private const val POLICY_PLAY_MS = 30 * 60_000L
+private const val POLICY_IDLE_MS = 2 * 3_600_000L
+private const val POLICY_RETRY_MS = 10 * 60_000L
+/** With no accounts known from the stream, one account list call at most this often. */
+private const val ACCOUNTS_LIST_MS = 15 * 60_000L
 private const val POST_TRADE_DEBOUNCE_MS = 2_000L
+/** A post-trade risk read waits until the account's last one is this old: the balance is on the stream already. */
+private const val POST_TRADE_MIN_AGE_MS = 90_000L
 private const val STALE_AFTER_MS = 60_000L
 
 class Repo(val prefs: Prefs) {
@@ -207,7 +226,10 @@ class Repo(val prefs: Prefs) {
             }
         )
         // MFP: refresh the trading policy after a rejection, not on a timer alone; only the rejected account's.
-        if (r is TradeResult.Rejected) { if (accountId != null) policyAt.remove(accountId) else policyAt.clear() }
+        // Picked up by the next post-trade read or background round.
+        if (r is TradeResult.Rejected) {
+            if (accountId != null) { policyAt.remove(accountId); policyRetryAt.remove(accountId) } else { policyAt.clear(); policyRetryAt.clear() }
+        }
         refreshRiskSoon(accountId)
         return r
     }
@@ -510,20 +532,29 @@ class Repo(val prefs: Prefs) {
 
     /**
      * One refresh after trading settles: restarted by every result, it runs 2 s after the last one and
-     * fetches only the risk snapshot (floors, margin: not on the stream) of the accounts traded.
+     * fetches only the risk snapshot (floors, margin: not on the stream) of the accounts traded, plus the
+     * policy if due. An account read less than 90 s before waits until those 90 s are up; one read since
+     * things settled (a background round) is enough and skips it.
      * Positions, orders and fills come from the account stream; the slow cross-check is in [startRiskRefresh].
      */
     @Synchronized private fun refreshRiskSoon(accountId: String? = null) {
         postTradeIds += accountId ?: _tradeAccount.value ?: return
         postTradeJob?.cancel()
+        val settled = System.currentTimeMillis() + POST_TRADE_DEBOUNCE_MS
         postTradeJob = scope.launch {
             delay(POST_TRADE_DEBOUNCE_MS)
             val key = _apiKey.value ?: return@launch
             // Each id leaves the set only once fetched: a newer result that restarts this mid-way keeps the rest.
-            for (id in postTradeIds.toList()) {
+            // Longest unread first: those are ready soonest.
+            for (id in postTradeIds.sortedBy { riskAt[it] ?: 0L }) {
+                var last = riskAt[id] ?: 0L
+                while (last < settled && last + POST_TRADE_MIN_AGE_MS > System.currentTimeMillis()) {
+                    delay(last + POST_TRADE_MIN_AGE_MS - System.currentTimeMillis())
+                    last = riskAt[id] ?: 0L
+                }
                 val st = account.accounts.value[id]
-                if (st == null || st.account.status == "active") {
-                    refreshAccount(key, id, crossCheck = false)
+                if (last < settled && (st == null || st.account.status == "active")) {
+                    refreshAccount(key, id)
                     riskAt[id] = System.currentTimeMillis()
                 }
                 postTradeIds.remove(id)
@@ -557,12 +588,14 @@ class Repo(val prefs: Prefs) {
 
     /**
      * Pull everything fresh without restarting the app: a new account snapshot (no resume),
-     * a new market socket with chart history, markets, risk floors, policies and the
-     * overview stats, and a tick for screens that loaded REST data.
+     * a new market socket with chart history, markets and the overview stats, and a tick for
+     * screens that loaded REST data. [manual] (a pull or a tap) also refetches every policy,
+     * one per background round, and lets the next round go at once; a return to the app
+     * ([onForeground]) leaves both on their clocks.
      */
     @Volatile private var lastRefreshAt = 0L
 
-    fun refreshAll() {
+    fun refreshAll(manual: Boolean = true) {
         // Repeated pulls or badge taps would reopen the account socket each time (MFP caps sockets per key).
         val now = System.currentTimeMillis()
         if (now - lastRefreshAt < 3_000) return
@@ -574,7 +607,7 @@ class Repo(val prefs: Prefs) {
         // The 1h bars are not dropped: a refetch of every market is minutes of MFP's history allowance.
         // 1h and 4h changes now come from one per-market 1h fetch: a refresh lets every market load again.
         extrasLoadedAt = 0; chg1hAtById.clear()
-        policyAt.clear()
+        if (manual) { policyAt.clear(); policyRetryAt.clear(); roundAt = 0 }
         startRiskRefresh()
         _refreshTick.update { it + 1 }
     }
@@ -606,7 +639,7 @@ class Repo(val prefs: Prefs) {
             if (away > STALE_AFTER_MS) _refreshTick.update { it + 1 }
             return
         }
-        if (away > STALE_AFTER_MS) { refreshAll(); return }
+        if (away > STALE_AFTER_MS) { refreshAll(manual = false); return }
         // Away past the grace period the sockets were closed (or the frozen process left them backed up):
         // open fresh ones. A shorter switch keeps them and just probes, so app switching doesn't burn
         // MFP's connection admissions.
@@ -651,7 +684,7 @@ class Repo(val prefs: Prefs) {
      * Rolling 1-hour and 4-hour change per market, both from one fetch of 30 hourly candles (the
      * same request the custom daily open reads, so it is often cached already). The candles are
      * fetched once every 15 minutes per market (MFP allows 30 history requests a minute per key,
-     * across devices, and the list holds over a hundred markets); between fetches the changes are
+     * and the list holds over a hundred markets); between fetches the changes are
      * worked out again from the bars in hand and the live price, at no cost.
      */
     private val _chg1h = MutableStateFlow<Map<String, Double>>(emptyMap())
@@ -737,10 +770,17 @@ class Repo(val prefs: Prefs) {
     private val riskAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val crossAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
     @Volatile private var accountsListAt = 0L
+    /** Start of the last background round that sent GETs, and how many there have been since process start. */
+    @Volatile private var roundAt = 0L
+    @Volatile private var rounds = 0
+    /** Whether GET /v1/accounts carries the risk floors (null: not seen yet). False: one account read per round, for good. */
+    @Volatile private var listHasFloors: Boolean? = null
+    /** Active accounts the list returned without floors: read one by one. */
+    private val listMisses = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     /**
-     * After the account stream comes back from a drop, the busy accounts get one cross-check (~10 s later,
-     * once the snapshot has settled): events may have gone missing while it was down.
+     * After the account stream comes back from a drop, the busy accounts get one cross-check (at the next round,
+     * ~10 s later at the soonest, once the snapshot has settled): events may have gone missing while it was down.
      */
     private val reconnectWatch = scope.launch {
         var wasLive = false
@@ -758,12 +798,17 @@ class Repo(val prefs: Prefs) {
 
     /**
      * The stream carries realized balance only; floors and rule room come from REST. Each account is due on
-     * its own clock: every 60 s while it holds positions or orders (15 s once less than a quarter of its loss
-     * allowance is left, as the drawdown floor can trail equity), every 5 min with nothing open (its balance
+     * its own clock: every 5 min while it holds positions or orders (150 s once less than a quarter of its loss
+     * allowance is left, as the drawdown floor can trail equity), every 30 min with nothing open (its balance
      * only moves through fills, which refresh it after the trade anyway), twice as long in the background.
-     * Breached or finished accounts: never. At most two accounts per 5 s round, so a fresh start spreads out.
-     * Positions and orders come from the account stream; REST checks them only every 5 min per busy account
-     * (and once after a stream reconnect), never in the background.
+     * Breached or finished accounts: never.
+     *
+     * The work goes in rounds at least [RISK_GAP_MS] apart ([RISK_START_GAP_MS] for the first few after process
+     * start); the gap and the count live in fields, so a restart of this job (every foreground) doesn't reset them.
+     * A round sends at most one risk read, one policy read and one cross-check (2 GETs). The risk read is one
+     * GET /v1/accounts for every account while that list carries the floors, else the most overdue account
+     * alone (busy first). Positions and orders come from the account stream; REST checks them only every
+     * 30 min per busy account (and once after a stream reconnect), never in the background.
      */
     private fun startRiskRefresh() {
         riskJob?.cancel()
@@ -776,18 +821,19 @@ class Repo(val prefs: Prefs) {
                     // Give the stream a moment to list the accounts; failing that, one list call now and then.
                     if (tries++ < 10) { delay(1_000); continue }
                     val now = System.currentTimeMillis()
-                    if (now - accountsListAt > RISK_IDLE_MS) {
+                    if (now - accountsListAt > ACCOUNTS_LIST_MS) {
                         accountsListAt = now
-                        runCatching { rest.accounts(key) }.onSuccess { list -> list.filter { it.status == "active" }.forEach { account.mergeRisk(it) } }
+                        runCatching { rest.accounts(key) }.onSuccess(::mergeAccountList)
                     }
                     delay(5_000); continue
                 }
                 val vis = _visible.value
                 val now = System.currentTimeMillis()
+                if (now - roundAt < (if (rounds < RISK_START_ROUNDS) RISK_START_GAP_MS else RISK_GAP_MS)) { delay(5_000); continue }
                 val marks = market.marks.value
-                val due = known.mapNotNull { s ->
+                val active = known.filter { it.account.status == "active" }
+                val due = active.mapNotNull { s ->
                     val id = s.account.id
-                    if (s.account.status != "active") return@mapNotNull null
                     // The first cross-check comes a full interval after the account is first seen: the snapshot is fresh.
                     crossAt.putIfAbsent(id, now)
                     val busy = s.positions.isNotEmpty() || s.orders.isNotEmpty()
@@ -796,14 +842,54 @@ class Repo(val prefs: Prefs) {
                     val late = now - (riskAt[id] ?: 0L) - every
                     if (late >= 0) Triple(id, busy, late) else null
                 }.sortedWith(compareByDescending<Triple<String, Boolean, Long>> { it.second }.thenByDescending { it.third })
-                for ((id, busy, _) in due.take(2)) {
-                    val cross = vis && busy && now - (crossAt[id] ?: now) >= CROSS_CHECK_MS
-                    riskAt[id] = now
-                    if (cross) crossAt[id] = now
-                    refreshAccount(key, id, crossCheck = cross)
+                val riskId = due.firstOrNull()?.first
+                // The trade account's policy first, then the longest unread.
+                val tradeId = _tradeAccount.value
+                val policyId = active.map { it.account.id }.filter(::policyDue)
+                    .sortedWith(compareBy<String> { it != tradeId }.thenBy { policyAt[it] ?: 0L }).firstOrNull()
+                val crossId = if (!vis) null else active.filter { s -> (s.positions.isNotEmpty() || s.orders.isNotEmpty()) &&
+                    now - (crossAt[s.account.id] ?: now) >= CROSS_CHECK_MS }.minByOrNull { crossAt[it.account.id] ?: now }?.account?.id
+                if (riskId == null && policyId == null && crossId == null) { delay(5_000); continue }
+                // Stamped before sending: a restart mid-round (foreground) must not start another at once.
+                roundAt = now; rounds++
+                if (riskId != null) {
+                    if (listHasFloors == false || riskId in listMisses) {
+                        riskAt[riskId] = now
+                        refreshAccount(key, riskId, policy = false)
+                    } else {
+                        // Refused (budget) or failed: nothing more for risk this round.
+                        runCatching { rest.accounts(key) }.onSuccess { list ->
+                            mergeAccountList(list)
+                            // Not in the list as active (the stream and REST disagree): wait its interval, not the next round.
+                            if (listHasFloors != false && riskId !in listMisses && (riskAt[riskId] ?: 0L) < now) riskAt[riskId] = now
+                        }.onFailure { Log.w(TAG, "accounts: ${it.message}") }
+                    }
                 }
+                policyId?.let { fetchPolicy(key, it) }
+                crossId?.let { crossAt[it] = now; crossCheck(key, it) }
                 delay(5_000)
             }
+        }
+    }
+
+    /**
+     * Risk from GET /v1/accounts. Only items whose risk carries floors are merged: [AccountStream.mergeRisk]
+     * replaces the whole block, so one without would wipe them (rule requirements missing from the list are
+     * kept from what the account had). Learns whether the list carries floors at all.
+     */
+    private fun mergeAccountList(list: List<Account>) {
+        val now = System.currentTimeMillis()
+        val active = list.filter { it.status == "active" }
+        val floored = active.filter { it.risk?.dailyLossFloor != null || it.risk?.maxDrawdownFloor != null }
+        if (listHasFloors != false && active.isNotEmpty()) listHasFloors = floored.isNotEmpty()
+        listMisses.clear()
+        if (floored.isNotEmpty()) listMisses += active.filter { it !in floored }.map { it.id }
+        for (acc in floored) {
+            val r = acc.risk ?: continue
+            // mergeRisk only updates accounts the stream holds: one it doesn't is not marked read.
+            val old = (account.accounts.value[acc.id] ?: continue).account.risk
+            account.mergeRisk(if (r.requirements != null || old?.requirements == null) acc else acc.copy(risk = r.copy(requirements = old.requirements)))
+            riskAt[acc.id] = now
         }
     }
 
@@ -834,29 +920,42 @@ class Repo(val prefs: Prefs) {
             }
     }
 
-    /** Rule floors from REST, plus a position cross-check for active accounts. */
-    /** Exposure caps per account; they rarely change, so fetched at most every 10 minutes. */
+    /** Exposure caps per account; they rarely change, so fetched at most every 30 min (2 h for accounts not in play). */
     private val _policies = MutableStateFlow<Map<String, TradingPolicy>>(emptyMap())
     val policies = _policies.asStateFlow()
     private val policyAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    /** A policy fetch that failed is not tried again before this. */
+    private val policyRetryAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
-    private suspend fun refreshAccount(key: String, id: String, crossCheck: Boolean = true) {
-        val acc = runCatching { rest.account(key, id) }.onFailure { Log.w(TAG, "account $id: ${it.message}") }.getOrNull() ?: return
-        account.mergeRisk(acc)
-        // Policies: every 10 min for accounts in play, every 30 min for the rest (and at once after a rejection).
+    /** Policies: every 30 min for accounts in play, every 2 h for the rest (and at once after a rejection). */
+    private fun policyDue(id: String): Boolean {
+        val now = System.currentTimeMillis()
+        if (now < (policyRetryAt[id] ?: 0L)) return false
         val st = account.accounts.value[id]
         val inPlay = st == null || st.positions.isNotEmpty() || st.orders.isNotEmpty() || id == _tradeAccount.value
-        if (acc.status == "active" && System.currentTimeMillis() - (policyAt[id] ?: 0) > (if (inPlay) 600_000 else 1_800_000)) {
-            runCatching { rest.tradingPolicy(key, id) }.onSuccess { pol ->
-                policyAt[id] = System.currentTimeMillis(); _policies.update { it + (id to pol) }
-                Competitions.ids = if (pol.competition != null) Competitions.ids + id else Competitions.ids - id
-            }
-        }
-        if (acc.status == "active" && crossCheck) {
-            val asked = System.currentTimeMillis()
-            runCatching { rest.positions(key, id) }.onSuccess { account.reconcilePositions(id, it, asked) }
-            refreshOrders(key, id, asked)
-        }
+        return now - (policyAt[id] ?: 0) > (if (inPlay) POLICY_PLAY_MS else POLICY_IDLE_MS)
+    }
+
+    private suspend fun fetchPolicy(key: String, id: String) {
+        runCatching { rest.tradingPolicy(key, id) }.onSuccess { pol ->
+            policyAt[id] = System.currentTimeMillis(); policyRetryAt.remove(id); _policies.update { it + (id to pol) }
+            Competitions.ids = if (pol.competition != null) Competitions.ids + id else Competitions.ids - id
+        }.onFailure { Log.w(TAG, "policy $id: ${it.message}"); policyRetryAt[id] = System.currentTimeMillis() + POLICY_RETRY_MS }
+    }
+
+    /** Rule floors and margin from REST, and the policy when due unless [policy] is false (the round fetches its own). */
+    private suspend fun refreshAccount(key: String, id: String, policy: Boolean = true) {
+        val acc = runCatching { rest.account(key, id) }.onFailure { Log.w(TAG, "account $id: ${it.message}") }.getOrNull() ?: return
+        account.mergeRisk(acc)
+        if (policy && acc.status == "active" && policyDue(id)) fetchPolicy(key, id)
+    }
+
+    /** REST cross-check of positions and orders: a safety net under the account stream. */
+    private suspend fun crossCheck(key: String, id: String) {
+        val asked = System.currentTimeMillis()
+        runCatching { rest.positions(key, id) }.onSuccess { account.reconcilePositions(id, it, asked) }
+            .onFailure { Log.w(TAG, "positions $id: ${it.message}") }
+        refreshOrders(key, id, asked)
     }
 
     /** REST cross-check of working orders. A full page may be cut off (MFP pages at 100): never drop orders on the strength of it. */

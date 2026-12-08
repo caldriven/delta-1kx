@@ -18,6 +18,8 @@ data class LivePos(val p: Position, val account: String, val mark: Double?, val 
     val name get() = ticker(p.symbol, p.provider)
     val side get() = "${if (p.isLong) "Long" else "Short"} ${p.leverage.toInt()}x"
     val value get() = p.size * (mark ?: p.entryPrice)
+    /** Size as shown: "+$10,000" long, "-$10,000" short. */
+    val sizeText get() = fmtUsd(if (p.isLong) value else -value, true)
 }
 
 /**
@@ -36,14 +38,17 @@ data class LiveSnap(
     val room: Double?,
 )
 
-fun liveSnap(repo: Repo): LiveSnap {
+/** [onlyAccount]: just that account (the widgets' choice); null or no longer active = every account. */
+fun liveSnap(repo: Repo, onlyAccount: String? = null): LiveSnap {
     val prefs = repo.prefs
     val marks = repo.market.marks.value
     val conn = repo.account.conn.value
     val all = repo.account.accounts.value.values
     val split = prefs.profitSplit
     fun net(v: Double) = if (v > 0) v * split / 100.0 else v
-    val accounts = all.filter { it.account.status == "active" && !(prefs.hideComp && isComp(it)) }
+    val active = all.filter { it.account.status == "active" }
+    val one = onlyAccount?.let { id -> active.filter { it.account.id == id } }.orEmpty()
+    val accounts = one.ifEmpty { active.filter { !(prefs.hideComp && isComp(it)) } }
     val positions = accounts.flatMap { s ->
         s.positions.values.map { p ->
             // No price yet reads as zero on some feeds: show a dash rather than 0.0000000 and a made-up PnL.
@@ -54,7 +59,7 @@ fun liveSnap(repo: Repo): LiveSnap {
     }.sortedByDescending { it.value }
     // Equity and room of the accounts in play; with nothing open, of the account being traded.
     val busy = accounts.filter { it.positions.isNotEmpty() }
-        .ifEmpty { accounts.filter { it.account.id == repo.tradeAccount.value } }
+        .ifEmpty { if (one.isNotEmpty()) one else accounts.filter { it.account.id == repo.tradeAccount.value } }
         .map { riskOf(it, marks) }
     return LiveSnap(
         hasKey = repo.apiKey.value != null,

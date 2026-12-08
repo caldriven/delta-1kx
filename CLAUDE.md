@@ -1,0 +1,2 @@
+- Keep screenshots in `docs/ui-review/` out of git.
+- Tick off items in `docs/ui-review.md` as they are done or dropped.

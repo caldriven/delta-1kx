@@ -53,6 +53,7 @@ import androidx.compose.material.icons.filled.HorizontalRule
 import androidx.compose.material.icons.filled.Reorder
 import androidx.compose.material.icons.filled.Insights
 import androidx.compose.material.icons.filled.StackedLineChart
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
@@ -323,30 +324,29 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
     // Chart layers switched off in the Layers menu.
     var hidden by remember { mutableStateOf(repo.prefs.chartHidden) }
     fun shows(layer: String) = layer !in hidden
-    // Your fills in this market, as candle markers; reloaded when a new fill arrives.
-    var fillMarks by remember(market.marketId, tradeAcc?.account?.id) { mutableStateOf<List<FillMark>>(emptyList()) }
+    // Your fills in this market, as candle markers. Loaded per account, not per market, so switching markets
+    // costs no reads (fills count against the key's hourly read budget); new fills come in on the account stream.
+    var accFills by remember(tradeAcc?.account?.id) { mutableStateOf<List<com.alex.mfppro.data.Fill>>(emptyList()) }
     val tick by repo.refreshTick.collectAsStateWithLifecycle()
-    LaunchedEffect(market.marketId, tradeAcc?.account?.id, shows("fills"), tick) {
+    LaunchedEffect(tradeAcc?.account?.id, shows("fills"), tick) {
         val id = tradeAcc?.account?.id ?: return@LaunchedEffect
-        if (!shows("fills")) { fillMarks = emptyList(); return@LaunchedEffect }
-        suspend fun load() = runCatching { repo.fills(id, maxPages = 3) }.getOrNull()?.let { list ->
-            fillMarks = list.filter { it.marketId == market.marketId || it.symbol.equals(market.symbol, true) }
-                .map { FillMark(it.settledAt ?: it.requestedAt, it.side == "buy", it.fillPrice) }
-        }
+        if (!shows("fills")) { accFills = emptyList(); return@LaunchedEffect }
+        suspend fun load() = runCatching { repo.fills(id, maxPages = 3) }.getOrNull()?.let { accFills = it }
         load()
-        // New fills come in on the account stream and are added as they are; a fill that doesn't read
-        // as one reloads the list, at most once per 30 s (fills count against the key's read budget).
+        // New fills are added as they are; a fill that doesn't read as one reloads the list, at most once per 30 s.
         var loadedAt = System.currentTimeMillis()
         repo.account.fills.collect { j ->
             val f = repo.fillOf(j)
             if (f != null) {
-                val mk = FillMark(f.settledAt ?: f.requestedAt, f.side == "buy", f.fillPrice)
-                if (f.accountId == id && (f.marketId == market.marketId || f.symbol.equals(market.symbol, true)) && mk !in fillMarks)
-                    fillMarks = fillMarks + mk
+                if (f.accountId == id && accFills.none { it.id == f.id }) accFills = listOf(f) + accFills
             } else if (System.currentTimeMillis() - loadedAt > 30_000) {
                 loadedAt = System.currentTimeMillis(); delay(1500); load()
             }
         }
+    }
+    val fillMarks = remember(accFills, market.marketId) {
+        accFills.filter { it.marketId == market.marketId || it.symbol.equals(market.symbol, true) }
+            .map { FillMark(it.settledAt ?: it.requestedAt, it.side == "buy", it.fillPrice) }
     }
     fun pctAway(px: Double) = mark?.let { fmtPct((px / it - 1) * 100) } ?: ""
     // Resting entry orders in this market (not TP/SL, which ride on the position), plus the draft limit.
@@ -483,10 +483,12 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
                 if (!connected) Text("  ● tap ↻", color = C.accent, fontSize = 10.sp,
                     modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable { repo.refreshAll() }.padding(horizontal = 2.dp))
             }
+            if (!mini) FavStar(repo, market.marketId, 17.dp)
             VenueSwap(market, venues.ifEmpty { markets }, onPickMarket)
             Text(fmtPrice(live), style = num.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold, color = pnlColor(today)))
             Text(" " + fmtPct(today), style = num.copy(fontSize = 11.sp, color = pnlColor(today)))
         }
+        if (!mini && !focus) FavStrip(repo, market.marketId, onPickMarket)
         var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
         LaunchedEffect(Unit) { while (true) { delay(1000); now = System.currentTimeMillis() } }
         androidx.compose.animation.AnimatedVisibility(!compact && !focus && !mini) { Row(
@@ -899,6 +901,45 @@ private fun TradesTape(repo: Repo, market: Market) {
     }
 }
 
+/**
+ * Favourites as a row of chips under the header: ticker and the day's change, the open market
+ * highlighted. One tap switches market. Hidden until something is starred.
+ */
+@Composable
+private fun FavStrip(repo: Repo, current: String, onPick: (String) -> Unit) {
+    val favs = Favs.of(repo).mapNotNull { repo.market(it) }
+    if (favs.isEmpty()) return
+    val stats by repo.market.stats.collectThrottled(1000)
+    val extras by repo.extras.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) { repo.loadOverviewExtras() }
+    DisposableEffect(favs.map { it.marketId }) {
+        val subs = favs.map { Sub("marketStats", it.provider, it.coin) }
+        subs.forEach { repo.market.acquire(it) }
+        onDispose { subs.forEach { repo.market.release(it) } }
+    }
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 3.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Filled.Star, "Favourites", tint = Color(0xFFF0B90B), modifier = Modifier.size(14.dp))
+        for (m in favs) {
+            val on = m.marketId == current
+            // Since today's daily open, as the header and Markets show it; the rolling 24h until the open loads.
+            val px = stats[m.feedKey]?.markPx
+            val open = extras[m.marketId]?.dayOpen?.takeIf { it > 0 }
+            val chg = if (px != null && open != null) (px / open - 1) * 100 else stats[m.feedKey]?.change24hPct
+            Row(
+                Modifier.clip(RoundedCornerShape(6.dp)).background(if (on) C.accent.copy(alpha = 0.16f) else C.panel)
+                    .clickable(enabled = !on) { onPick(m.marketId) }.padding(horizontal = 8.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(m.symbol, color = if (on) C.accent else C.text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Text(" " + fmtPct(chg), style = num.copy(fontSize = 11.sp, color = pnlColor(chg)), maxLines = 1)
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun MarketPicker(repo: Repo, markets: List<Market>, classes: Map<String, String>, onDismiss: () -> Unit, onPick: (Market) -> Unit) {
@@ -949,8 +990,11 @@ internal fun MarketPicker(repo: Repo, markets: List<Market>, classes: Map<String
         }
         val base = (if (venue != null) all.filter { it.provider == venue } else markets)
             .filter { q.isBlank() || it.symbol.contains(q, true) || it.coin.contains(q, true) }
-        val filtered = if (sortBy == "name") base.sortedBy { it.symbol }
+        val sorted = if (sortBy == "name") base.sortedBy { it.symbol }
             else base.partition { value(it) != null }.let { (has, none) -> has.sortedByDescending { value(it)!! } + none.sortedBy { it.symbol } }
+        // Starred markets first, in the chosen sort among themselves.
+        val favIds = Favs.of(repo)
+        val filtered = sorted.partition { it.marketId in favIds }.let { (f, rest) -> f + rest }
         LazyColumn(Modifier.fillMaxWidth().height(480.dp)) {
             items(filtered, key = { it.marketId }) { m ->
                 val cls = AssetClasses.classOf(m, classes)
@@ -970,6 +1014,8 @@ internal fun MarketPicker(repo: Repo, markets: List<Market>, classes: Map<String
                         Text(fmtPrice(stats[m.feedKey]?.markPx), style = num.copy(fontSize = 12.sp))
                         Text((if (sortBy == "4h") "4h " else "Day ") + fmtPct(chg), style = num.copy(fontSize = 11.sp, color = pnlColor(chg)))
                     }
+                    Spacer(Modifier.width(4.dp))
+                    FavStar(repo, m.marketId)
                 }
             }
         }

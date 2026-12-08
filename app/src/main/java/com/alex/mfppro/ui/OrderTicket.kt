@@ -195,20 +195,28 @@ fun OrderTicket(repo: Repo, market: Market, request: TicketRequest, onDismiss: (
     val sideCol = if (buy) C.up else C.down
     val sideWord = if (buy) "Long" else "Short"
 
-    // Size-aware quote for market orders: fetched when the size or side changes (once typing pauses), then
-    // refreshed every 15 s while the ticket is open and on screen.
-    // Keyed on what the user typed, not on size (which moves with every book tick); size is read fresh each loop.
+    // Size-aware quote for market orders: fetched 1 s after the size or side last changed, then refreshed at most
+    // 3 times, 60 s apart, while the ticket is on screen. Live prices come from the market socket, not quotes:
+    // each is an authenticated GET (120 an hour per user across devices, 55 for this one). Never shown stale:
+    // once the refreshes stop, or one fails, it is cleared 60 s after it was fetched.
+    // Keyed on what the user typed, not on size (which moves with every book tick); size is read fresh each fetch.
     val sizeNow by androidx.compose.runtime.rememberUpdatedState(size)
+    var quoteAt by remember { androidx.compose.runtime.mutableLongStateOf(0L) }
+    // Fee rate of the last quote: a rate, not a price, so it still sizes fees after the quote is cleared.
+    var feeBps by remember { mutableStateOf<Double?>(null) }
     LaunchedEffect(usdText, buy, limit, stop, chase) {
         quote = null
         val key = repo.apiKey.value ?: return@LaunchedEffect
         if (limit || stop || chase || usdText.isBlank()) return@LaunchedEffect
-        delay(600)
-        while (true) {
-            if (sizeNow > 0 && repo.visible.value) runCatching { repo.trade.quote(key, market.marketId, if (buy) "buy" else "sell", sizeNow) }.onSuccess { quote = it }
-            // Quotes count against MFP's 60 reads a minute per key, shared with everything else the app reads (and other devices).
-            delay(15_000)
+        delay(1_000)
+        for (i in 0..3) {
+            if (i > 0) delay(60_000)
+            if (sizeNow <= 0 || !repo.visible.value) break
+            val q = runCatching { repo.trade.quote(key, market.marketId, if (buy) "buy" else "sell", sizeNow) }.getOrNull() ?: break
+            quote = q; quoteAt = System.currentTimeMillis()
+            (q.feeBps ?: q.estimatedFee?.let { f -> q.estimatedNotional?.takeIf { it > 0 }?.let { f / it * 10_000 } })?.let { feeBps = it }
         }
+        if (quote != null) { delay(quoteAt + 60_000 - System.currentTimeMillis()); quote = null }
     }
 
     // Prices go out on the market's tick, as the confirmation shows them.
@@ -264,8 +272,10 @@ fun OrderTicket(repo: Repo, market: Market, request: TicketRequest, onDismiss: (
                 if (marketable && !postOnly) put("marketable_limit_acknowledged", true)
             } else {
                 put("type", "market")
-                // MFP wants the midpoint the client saw; zero is refused outright.
-                (quote?.mid ?: refPx ?: mark)?.takeIf { it > 0 }?.let { put("expected_price", it) }
+                // MFP wants the midpoint the client saw; zero is refused outright. A quote's mid only while under
+                // 15 s old, else the live touch / mark from the socket.
+                val freshMid = quote?.mid?.takeIf { System.currentTimeMillis() - quoteAt < 15_000 }
+                (freshMid ?: refPx ?: mark)?.takeIf { it > 0 }?.let { put("expected_price", it) }
                 put("slippage_tolerance_bps", repo.slippageBps(a.account.id))
             }
             if (!reduceOnly) {
@@ -485,7 +495,8 @@ fun OrderTicket(repo: Repo, market: Market, request: TicketRequest, onDismiss: (
             // What this trade does to the rules: loss at the stop vs room left, or the move that breaches.
             val room = risk?.room
             if (room != null && size > 0 && refPx != null && !reduceOnly) {
-                val fee = quote?.estimatedFee ?: 0.0
+                // Before the first quote, or once it's cleared: the last quote's fee rate on the size typed.
+                val fee = quote?.estimatedFee ?: feeBps?.takeIf { !limit && !stop && !chase }?.let { usd * it / 10_000 } ?: 0.0
                 val slLoss = sl?.let { kotlin.math.abs(refPx - it) * size + fee * 2 }
                 Column(Modifier.padding(top = 8.dp).fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(C.bg).padding(10.dp)) {
                     if (slLoss != null) {
