@@ -31,6 +31,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.alex.mfppro.data.Killzones
 import com.alex.mfppro.data.Liquidity
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -64,6 +65,17 @@ data class Ind(
     // Sessions and opens
     val killzones: Boolean = true,
     val markets: Boolean = false,
+    // Session tuning, as Settings > Chart on the phone (Killzones.Settings).
+    /** Ids of the killzones and market sessions switched off one by one. */
+    val sessOff: List<String> = emptyList(),
+    /** A faint band down the whole chart instead of the thin strip. */
+    val sessBand: Boolean = false,
+    val sessLabels: Boolean = true,
+    /** Session highs and lows until price takes them; from "kz", "mkt" or "both". */
+    val sessLiqs: Boolean = false,
+    val sessLiqSource: String = "kz",
+    val sessLiqKeep: Int = 2,
+    val sessLiqTaken: Boolean = false,
     val opens: Boolean = true,
     val opensDay: Boolean = true,
     val opensWeek: Boolean = true,
@@ -79,6 +91,7 @@ data class Ind(
         length = liqLength.coerceIn(2, 500),
         mmr = liqMmr,
     )
+    val sessSettings get() = Killzones.Settings(sessOff.toSet(), sessBand, sessLabels, sessLiqs, sessLiqSource, sessLiqKeep.coerceIn(1, 10), sessLiqTaken)
 }
 
 private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -174,6 +187,37 @@ fun IndicatorMenu(ind: Ind, onChange: (Ind) -> Unit) {
                 Section("Sessions and opens")
                 Check("Killzones (strip along the bottom)", ind.killzones) { onChange(ind.copy(killzones = it)) }
                 Check("Market hours (strip along the top)", ind.markets) { onChange(ind.copy(markets = it)) }
+                Indent {
+                    for ((title, group) in listOf("Killzones" to Killzones.KILLZONES, "Markets" to Killzones.MARKETS)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(title, style = label, modifier = Modifier.width(62.dp))
+                            group.forEach { w ->
+                                Pill(w.short.removeSuffix(" KZ"), w.id !in ind.sessOff, Color(w.rgb)) {
+                                    onChange(ind.copy(sessOff = if (w.id in ind.sessOff) ind.sessOff - w.id else ind.sessOff + w.id))
+                                }
+                            }
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Style", style = label, modifier = Modifier.width(62.dp))
+                        Pill("Strip", !ind.sessBand) { onChange(ind.copy(sessBand = false)) }
+                        Pill("Band", ind.sessBand) { onChange(ind.copy(sessBand = true)) }
+                    }
+                    Check("Names on the chart", ind.sessLabels) { onChange(ind.copy(sessLabels = it)) }
+                    Check("Session highs and lows (until taken)", ind.sessLiqs) { onChange(ind.copy(sessLiqs = it)) }
+                    if (ind.sessLiqs) {
+                        Choice(listOf("kz" to "Killzones", "mkt" to "Markets", "both" to "Both"), ind.sessLiqSource) { onChange(ind.copy(sessLiqSource = it)) }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("Back", style = label, modifier = Modifier.width(62.dp))
+                            listOf(1, 2, 3, 5).forEach { k -> Pill(if (k == 1) "latest" else "$k", ind.sessLiqKeep == k) { onChange(ind.copy(sessLiqKeep = k)) } }
+                        }
+                        Check("Keep taken ones (faint)", ind.sessLiqTaken) { onChange(ind.copy(sessLiqTaken = it)) }
+                    }
+                    Text(
+                        "Times are each city's own (summer time included). Session highs and lows show on 1h and under, even with the strips off.",
+                        style = label.copy(fontSize = 10.sp, lineHeight = 13.sp), modifier = Modifier.padding(top = 2.dp, bottom = 4.dp),
+                    )
+                }
                 Check("Opens and previous day", ind.opens) { onChange(ind.copy(opens = it)) }
                 if (ind.opens) Indent {
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {

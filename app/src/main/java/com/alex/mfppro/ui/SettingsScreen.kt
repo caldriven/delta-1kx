@@ -637,9 +637,9 @@ private fun ChartPage(repo: Repo) {
     Section("Chart", DATA, Icons.Filled.Bolt) {
         Toggle("Real-time position value", "Live order book instead of slower mark", realtime, DATA) { repo.setRealtime(it) }
         var kz by remember { mutableStateOf(p.killzones) }
-        Toggle("Killzones", "Asia, London, NY AM and London close as a strip along the bottom", kz, DATA) { kz = it; p.killzones = it }
+        Toggle("Killzones", "Asia, London, NY AM and London close along the bottom; tune them under Sessions and killzones", kz, DATA) { kz = it; p.killzones = it }
         var sess by remember { mutableStateOf(p.showSessions) }
-        Toggle("Market hours", "Tokyo, London and New York along the top, weekend band", sess, DATA) { sess = it; p.showSessions = it }
+        Toggle("Market hours", "Tokyo, London and New York along the top, weekend band; tune them under Sessions and killzones", sess, DATA) { sess = it; p.showSessions = it }
 
         // Daily open: when "today" starts for the D/W/M opens, today's % change and pivots.
         Label("Daily open")
@@ -668,6 +668,45 @@ private fun ChartPage(repo: Repo) {
     // Fine-tuning, as in the Windows Indicators menu. Bumped by the reset so every control rereads its pref.
     var tuneRev by remember { mutableStateOf(0) }
     androidx.compose.runtime.key(tuneRev) {
+    Section("Sessions and killzones", DATA, Icons.Filled.Bolt) {
+        Note("Which windows the KZ and Sess overlays draw, and how. Times are each city's own, so summer time is always right.")
+        var off by remember { mutableStateOf(p.sessOff) }
+        fun flip(id: String) { off = if (id in off) off - id else off + id; p.sessOff = off }
+        for ((title, group) in listOf("Killzones" to com.alex.mfppro.data.Killzones.KILLZONES, "Market hours" to com.alex.mfppro.data.Killzones.MARKETS)) {
+            Row(Modifier.padding(top = 6.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(title, color = C.muted, fontSize = 12.sp, modifier = Modifier.width(92.dp))
+                for (w in group) Seg(w.short.removeSuffix(" KZ"), w.id !in off, Color(w.rgb)) { flip(w.id) }
+            }
+        }
+        Note("Asia 20:00–00:00 NY · London 07:00–10:00 London · NY AM 07:00–10:00 NY · London close 10:00–12:00 NY. " +
+            "Tokyo 09:00–15:00, London 08:00–16:30, New York 09:30–16:00, weekdays, local time.")
+        var band by remember { mutableStateOf(p.sessBand) }
+        Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Style", color = C.muted, fontSize = 12.sp, modifier = Modifier.width(92.dp))
+            Seg("Strip", !band, DATA) { band = false; p.sessBand = false }
+            Seg("Band", band, DATA) { band = true; p.sessBand = true }
+        }
+        Note("Strip: a thin bar along the edge that fills in as the window runs. Band: a faint shade behind the candles.")
+        var names by remember { mutableStateOf(p.sessLabels) }
+        Toggle("Names on the chart", "\"London KZ\", \"Tokyo\"… where each window starts, and on the session highs and lows", names, DATA) { names = it; p.sessLabels = it }
+        var liqs by remember { mutableStateOf(p.sessLiqs) }
+        Toggle("Session highs and lows", "Each finished session's high and low as a dashed line, until price trades through it (1h and under)", liqs, DATA) { liqs = it; p.sessLiqs = it }
+        if (liqs) {
+            var src by remember { mutableStateOf(p.sessLiqSource) }
+            Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("From", color = C.muted, fontSize = 12.sp, modifier = Modifier.width(92.dp))
+                for ((k, t) in listOf("kz" to "Killzones", "mkt" to "Market hours", "both" to "Both")) Seg(t, src == k, DATA) { src = k; p.sessLiqSource = k }
+            }
+            var keep by remember { mutableStateOf(p.sessLiqKeep) }
+            Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Sessions back", color = C.muted, fontSize = 12.sp, modifier = Modifier.width(92.dp))
+                for (k in listOf(1, 2, 3, 5)) Seg(if (k == 1) "latest" else "$k", keep == k, DATA) { keep = k; p.sessLiqKeep = k }
+            }
+            var taken by remember { mutableStateOf(p.sessLiqTaken) }
+            Toggle("Keep taken ones", "Faint, ending on the candle that took them", taken, DATA) { taken = it; p.sessLiqTaken = it }
+            Note("Only the windows switched on above give highs and lows. They show even with the KZ and Sess overlays off.")
+        }
+    }
     Section("Liquidation levels", DATA, Icons.Filled.Bolt) {
         Note("Ranges and volume-spike moves → fixed liq levels per leverage. Tap a label ⓘ on the chart for details.")
         var tiers by remember { mutableStateOf(p.liqTiers) }

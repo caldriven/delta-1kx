@@ -321,7 +321,14 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
     }
     var landscape by rememberSaveable { mutableStateOf(false) }
     // Two separate overlays: market hours (with the weekend band) and killzones.
-    val sessOpts = if (showSess || showKz) SessionOpts(markets = showSess, killzones = showKz) else null
+    // Settings > Chart tuning: which windows, strip or band, names, and the session highs and lows.
+    val sessCfg = remember { repo.prefs.sessionSettings() }
+    val sessLiqs = remember(chartCandles, sessCfg, interval) {
+        if (sessCfg.liqs && interval in listOf("1m", "5m", "15m", "1h"))
+            Killzones.sessionLiqs(chartCandles.orEmpty(), sessCfg.liqWindows, sessCfg.liqKeep).filter { sessCfg.liqTaken || !it.taken }
+        else emptyList()
+    }
+    val sessOpts = if (showSess || showKz || sessLiqs.isNotEmpty()) SessionOpts(markets = showSess, killzones = showKz, cfg = sessCfg, liqs = sessLiqs) else null
 
     // Dragging the position line sets TP (profit side) or SL (loss side); TP/SL lines drag to move.
     fun exitPreview(p: com.alex.mfppro.data.Position, px: Double, kind: String?): Pair<String, Color> {
