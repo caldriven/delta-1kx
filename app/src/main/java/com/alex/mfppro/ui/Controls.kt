@@ -205,12 +205,13 @@ fun BottomBar(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
                     ) {
-                        // A two-view button pops its icon when it flips.
+                        // A two-view button crossfades its icon when it flips (a gentle settle, not a pop).
                         androidx.compose.animation.AnimatedContent(
                             item.icon, label = "navIcon",
                             transitionSpec = {
-                                (androidx.compose.animation.scaleIn(initialScale = 0.6f) + androidx.compose.animation.fadeIn())
-                                    .togetherWith(androidx.compose.animation.scaleOut(targetScale = 0.6f) + androidx.compose.animation.fadeOut())
+                                val t = androidx.compose.animation.core.tween<Float>(200, easing = androidx.compose.animation.core.FastOutSlowInEasing)
+                                (androidx.compose.animation.scaleIn(t, initialScale = 0.9f) + androidx.compose.animation.fadeIn(t))
+                                    .togetherWith(androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(120)))
                             },
                         ) { ic -> Icon(ic, item.label, tint = tint, modifier = Modifier.size(20.dp)) }
                         if (m == null) Text(item.label, color = tint, fontSize = 10.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)

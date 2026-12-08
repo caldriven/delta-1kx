@@ -143,6 +143,9 @@ private fun IntervalRow(interval: String, fontSize: androidx.compose.ui.unit.Tex
     }
 }
 
+/** One length for every motion of a Chart/Trade flip or the bar dropping away, so they move as one. */
+const val FOCUS_MS = 320
+
 @Composable
 /**
  * [compact] = position-management layout: chart at about a third of the screen
@@ -520,7 +523,13 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
         if (!mini && !focus) FavStrip(repo, market.marketId, onPickMarket)
         var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
         LaunchedEffect(Unit) { while (true) { delay(1000); now = System.currentTimeMillis() } }
-        androidx.compose.animation.AnimatedVisibility(!compact && !focus && !mini) { Row(
+        // Chart/Trade swaps the stats strip for the account panel at once: folding one away while the other
+        // unfolds shoved the toolbar and chart up and down on every flip. Only focus mode folds it.
+        if (!compact && !mini) androidx.compose.animation.AnimatedVisibility(!focus,
+            enter = androidx.compose.animation.expandVertically(androidx.compose.animation.core.tween(FOCUS_MS, easing = androidx.compose.animation.core.FastOutSlowInEasing)) +
+                androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(FOCUS_MS, easing = androidx.compose.animation.core.FastOutSlowInEasing)),
+            exit = androidx.compose.animation.shrinkVertically(androidx.compose.animation.core.tween(FOCUS_MS, easing = androidx.compose.animation.core.FastOutSlowInEasing)) +
+                androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(FOCUS_MS / 2, easing = androidx.compose.animation.core.FastOutSlowInEasing))) { Row(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 3.dp),
             horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -542,7 +551,7 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
         if (acctPick) AccountPickerSheet(repo) { acctPick = false }
 
         // The account lives on the Trade view; Chart keeps just the asset and its stats on top.
-        androidx.compose.animation.AnimatedVisibility(!focus && compact && !mini) { RiskPanel(repo, Modifier.padding(top = 2.dp), showExposure = true) }
+        if (compact && !mini) RiskPanel(repo, Modifier.padding(top = 2.dp), showExposure = true)
 
         var barOpen by remember { mutableStateOf(repo.prefs.indBarOpen) }
         var crossKey by remember { mutableStateOf(0) }
@@ -609,7 +618,9 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
         val wantFill = mini || (!compact && !scrolls)
         var fillDp by remember { mutableStateOf<androidx.compose.ui.unit.Dp?>(null) }
         val goal = if (wantFill) fillDp ?: chartH else chartH
-        val animH by androidx.compose.animation.core.animateDpAsState(goal, androidx.compose.animation.core.tween(260), label = "chartH")
+        // The chart is the one thing that moves on a Chart/Trade flip, so it gets a calm ease-out.
+        val animH by androidx.compose.animation.core.animateDpAsState(goal,
+            androidx.compose.animation.core.tween(FOCUS_MS, easing = androidx.compose.animation.core.FastOutSlowInEasing), label = "chartH")
         val fillNow = wantFill && (fillDp == null || animH == goal)
         val sized = if (fillNow) Modifier.fillMaxWidth().weight(1f).onSizeChanged { fillDp = with(density) { it.height.toDp() } }
             else Modifier.fillMaxWidth().height(animH)
