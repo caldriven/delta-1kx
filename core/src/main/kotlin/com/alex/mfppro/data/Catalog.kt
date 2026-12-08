@@ -89,8 +89,95 @@ object Logos {
     }
 }
 
-/** Slower-moving overview numbers loaded on demand: 7-day price change and 24h OI change. */
+/**
+ * Slower-moving overview numbers: 7-day price change (from a saved reference and the live price, worked
+ * out again on every 1h pass), 24h OI change, and today's open.
+ */
 data class MarketExtra(val week: Double? = null, val oi24h: Double? = null, val dayOpen: Double? = null)
+
+/**
+ * What the overview needs to show figures straight after a restart, one compact string in [Prefs.overviewCache]:
+ * per market the 7-day reference price, the last 24h OI change, and the last [BARS] hourly bars (open time,
+ * open, close: enough for the 1h and 4h change). Header "o1|<save minute>", then one line per market:
+ * "id|<min back>:<ref>|<min back>:<oi>|<bars>", bars oldest first as "<hours>:<open>:<close>" joined by ','
+ * (hours: back from the save hour for the first, since the bar before for the rest, left out when 1; the
+ * open left out when it equals the close before). Prices to 7 significant digits.
+ */
+object OverviewCache {
+    const val BARS = 6
+    private const val HOUR = 3_600_000L
+    class Entry(val weekRef: Pair<Long, Double>? = null, val oi: Pair<Long, Double>? = null, val bars: List<Candle> = emptyList())
+
+    private fun num(v: Double, sig: Int = 7) =
+        java.math.BigDecimal(v).round(java.math.MathContext(sig)).stripTrailingZeros().toPlainString()
+
+    fun encode(entries: Map<String, Entry>, now: Long): String {
+        val min = now / 60_000
+        val hour = now / HOUR
+        val sb = StringBuilder("o1|$min")
+        for ((id, e) in entries) {
+            val ref = e.weekRef?.takeIf { it.second > 0 && it.second.isFinite() }?.let { "${maxOf(0, min - it.first / 60_000)}:${num(it.second)}" } ?: ""
+            val oi = e.oi?.takeIf { it.second.isFinite() }?.let { "${maxOf(0, min - it.first / 60_000)}:${num(it.second, 5)}" } ?: ""
+            var prevHour = 0L; var prevC: String? = null
+            val bars = e.bars.filter { it.o > 0 && it.c > 0 && it.o.isFinite() && it.c.isFinite() }.joinToString(",") { b ->
+                val h = b.openTime / HOUR
+                val gap = if (prevC == null) (hour - h).toString() else (h - prevHour).let { if (it == 1L) "" else it.toString() }
+                val o = num(b.o); val c = num(b.c)
+                prevHour = h
+                ("$gap:${if (o == prevC) "" else o}:$c").also { prevC = c }
+            }
+            if (ref.isEmpty() && oi.isEmpty() && bars.isEmpty()) continue
+            sb.append('\n').append(id).append('|').append(ref).append('|').append(oi).append('|').append(bars)
+        }
+        return sb.toString()
+    }
+
+    /** Unreadable lines are skipped; a string in an unknown format gives nothing. */
+    fun decode(s: String): Map<String, Entry> {
+        val lines = s.split('\n')
+        val head = lines.firstOrNull()?.split('|') ?: return emptyMap()
+        if (head.size != 2 || head[0] != "o1") return emptyMap()
+        val min = head[1].toLongOrNull() ?: return emptyMap()
+        val hour = min * 60_000 / HOUR
+        fun timed(f: String): Pair<Long, Double>? {
+            val p = f.split(':').takeIf { it.size == 2 } ?: return null
+            val back = p[0].toLongOrNull() ?: return null
+            return (min - back) * 60_000 to (p[1].toDoubleOrNull() ?: return null)
+        }
+        val out = HashMap<String, Entry>()
+        for (l in lines.drop(1)) {
+            val p = l.split('|').takeIf { it.size >= 4 } ?: continue
+            val id = p.dropLast(3).joinToString("|")
+            val (r, o, b) = p.takeLast(3)
+            val bars = ArrayList<Candle>()
+            var h = 0L; var prevC = 0.0
+            val ok = b.isEmpty() || b.split(',').all { t ->
+                val q = t.split(':').takeIf { it.size == 3 } ?: return@all false
+                h = if (bars.isEmpty()) hour - (q[0].toLongOrNull() ?: return@all false) else h + (if (q[0].isEmpty()) 1L else q[0].toLongOrNull() ?: return@all false)
+                val c = q[2].toDoubleOrNull() ?: return@all false
+                val op = if (q[1].isEmpty()) prevC else q[1].toDoubleOrNull() ?: return@all false
+                bars += Candle(h * HOUR, op, maxOf(op, c), minOf(op, c), c, 0.0)
+                prevC = c
+                true
+            }
+            out[id] = Entry(if (r.isEmpty()) null else timed(r), if (o.isEmpty()) null else timed(o), if (ok) bars else emptyList())
+        }
+        return out
+    }
+
+    /**
+     * The 7-day reference from hourly bars: the close of the last bar opened at or before [now] - 7 days; bars that
+     * don't reach back that far give the first bar's open (only meaningful for a full answer: a young market).
+     */
+    fun weekRef(bars: List<Candle>, now: Long): Double? {
+        val t = now - 7 * 24 * HOUR
+        return (bars.lastOrNull { it.openTime <= t }?.c ?: bars.firstOrNull()?.o)?.takeIf { it > 0 }
+    }
+
+    /** As [weekRef], but null unless the bars reach back to [now] - 7 days. */
+    fun weekRefCovered(bars: List<Candle>, now: Long): Double? =
+        if ((bars.firstOrNull()?.openTime ?: Long.MAX_VALUE) <= now - 7 * 24 * HOUR) weekRef(bars, now) else null
+}
 
 /**
  * MFP's clock, from the market stream's ping replies, so day boundaries don't depend on the
