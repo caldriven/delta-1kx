@@ -2,12 +2,16 @@ package com.alex.mfppro.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import com.alex.mfppro.data.AssetClasses
 import com.alex.mfppro.data.Candle
+import com.alex.mfppro.data.Killzones
 import com.alex.mfppro.data.Opens
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -23,9 +27,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.layout.positionInParent
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -40,7 +42,6 @@ import androidx.compose.material.icons.automirrored.filled.Notes
 import androidx.compose.material.icons.automirrored.filled.TrendingDown
 import androidx.compose.material.icons.automirrored.filled.TrendingUp
 import androidx.compose.material.icons.filled.Adjust
-import androidx.compose.material.icons.filled.BubbleChart
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CandlestickChart
 import androidx.compose.material.icons.filled.Layers
@@ -51,8 +52,6 @@ import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.HorizontalRule
 import androidx.compose.material.icons.filled.Reorder
-import androidx.compose.material.icons.filled.Insights
-import androidx.compose.material.icons.filled.StackedLineChart
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -227,11 +226,14 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
     val multi = showAll && scoped.size > 1
     val myPositions = scoped.flatMap { a -> a.positions.values.filter { it.inMarket(market) } }
 
-    // Section under the chart; -1 = none open, so the chart fills the screen and nothing scrolls.
+    // Section under the chart; -1 = none open. An open one is a sheet over the lower part of the chart,
+    // so the chart itself never changes size or leaves the screen.
     var tab by rememberSaveable { mutableStateOf(-1) }
-    var viewPick by rememberSaveable { mutableStateOf(0) }
-    // The mini window is always the candle chart.
-    val view = if (mini) 0 else viewPick
+    // The sheet pulled up to most of the chart, and which order-flow view it shows.
+    var sheetTall by rememberSaveable { mutableStateOf(false) }
+    var flowView by rememberSaveable { mutableStateOf(0) }
+    // Back closes the open sheet before it leaves the screen.
+    androidx.activity.compose.BackHandler(enabled = tab >= 0 && !compact && !mini) { tab = -1 }
     var exitAsk by remember { mutableStateOf<ExitAsk?>(null) }
     var confirmAsk by remember { mutableStateOf<ChartAsk?>(null) }
     val tradeScope = rememberCoroutineScope()
@@ -293,6 +295,7 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
         val heat = repo.prefs.liqHeat
         val history = repo.prefs.liqHistory
         val events = repo.prefs.liqEvents
+        val naked = repo.prefs.nakedPocs
         val (ov, np) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             val ov = if (showLiq && bars.size > 20) {
                 LiqOverlay(
@@ -302,9 +305,15 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
                     com.alex.mfppro.data.Liquidity.compression(bars),
                 )
             } else null
-            ov to if (showPoc && interval in listOf("1m", "5m", "15m", "1h")) com.alex.mfppro.data.VolumeProfile.nakedPocs(bars) else emptyList()
+            ov to if (showPoc && naked && interval in listOf("1m", "5m", "15m", "1h")) com.alex.mfppro.data.VolumeProfile.nakedPocs(bars) else emptyList()
         }
         liqOv = ov; npocs = np
+    }
+    // Where the volume profile starts (Settings > Chart): null = the bars on screen.
+    val vpSince = when (repo.prefs.vpRange) {
+        "visible" -> null
+        "session" -> Opens.dayStart()
+        else -> if (interval in listOf("1m", "5m", "15m", "1h")) Opens.dayStart() else null
     }
     var landscape by rememberSaveable { mutableStateOf(false) }
     // Two separate overlays: market hours (with the weekend band) and killzones.
@@ -373,6 +382,32 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
         })
     // Daily pivots on intraday candles; weekly once a candle is 4h or longer, where daily levels crowd together.
     val weeklyPivots = interval in listOf("4h", "1d", "1w", "1M")
+    // Opens and previous day, as picked in Settings > Chart. Lines further than the fade distance from the price are faint.
+    val openLines = run {
+        val pf = repo.prefs
+        val intraday = interval in listOf("1m", "5m", "15m", "1h")
+        // NY midnight needs intraday bars; previous day high/low comes from the UTC dailies.
+        val nyMid = remember(chartCandles, pf.opensNyMid, intraday) {
+            if (pf.opensNyMid && intraday) Killzones.levels(chartCandles.orEmpty())
+                .lastOrNull { it.current && it.kind == Killzones.Kind.NY_MIDNIGHT }?.price else null
+        }
+        val prev = remember(days, pf.prevDay) { if (pf.prevDay) Killzones.levels(days).filter { it.current } else emptyList() }
+        val fade = pf.fadePct
+        val ref = live ?: mark
+        fun line(px: Double?, col: Color, label: String) = px?.let {
+            val far = fade < 100f && ref != null && kotlin.math.abs(it / ref - 1) * 100 > fade
+            PriceLine(it, if (far) col.copy(alpha = col.alpha * 0.45f) else col, label, ref = true)
+        }
+        fun kind(k: Killzones.Kind, px: Double?) = line(px, Color(k.rgb), k.short)
+        listOfNotNull(
+            line(mOpen.takeIf { pf.opensMonth }, OPEN_M, "M open"),
+            line(wOpen.takeIf { pf.opensWeek }, OPEN_W, "W open"),
+            line(dOpen.takeIf { pf.opensDay }, OPEN_D, "D open"),
+            kind(Killzones.Kind.NY_MIDNIGHT, nyMid),
+            kind(Killzones.Kind.PDH, prev.lastOrNull { it.kind == Killzones.Kind.PDH }?.price),
+            kind(Killzones.Kind.PDL, prev.lastOrNull { it.kind == Killzones.Kind.PDL }?.price),
+        )
+    }
     val pivotLines = if (showPivots) Opens.pivots(days, weeklyPivots, hours)?.let { pv ->
         val tag = if (weeklyPivots) "W" else "D"
         listOf(
@@ -451,21 +486,15 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
                 px.takeIf { it > 0 }?.let { PriceLine(it, PASS, "Pass target", parts = listOfNotNull("Pass target", away(it), "+" + fmtUsd(need), tag.ifBlank { null })) }
             } },
         ) + exitLines
-    } + (if (showOpens && !mini) listOfNotNull(
-        mOpen?.let { PriceLine(it, OPEN_M, "M open", ref = true) },
-        wOpen?.let { PriceLine(it, OPEN_W, "W open", ref = true) },
-        dOpen?.let { PriceLine(it, OPEN_D, "D open", ref = true) },
-    ) else emptyList()) + (if (mini) emptyList() else pivotLines)
+    } + (if (showOpens && !mini) openLines else emptyList()) + (if (mini) emptyList() else pivotLines)
 
     Column(Modifier.fillMaxSize().background(C.bg)) {
-    // Chart view scrolls only while a section is open (or on the data view, which is a long list).
+    // Chart view never scrolls: sections open as a sheet over the chart.
     // Trade view is one long page: chart, quick panel and positions scroll together.
-    val scrolls = !mini && (compact || tab >= 0 || view == 1)
+    val scrolls = !mini && compact
     val pageScroll = rememberScrollState()
     // Switching Chart/Trade starts at the top, positions below the fold.
     LaunchedEffect(compact) { pageScroll.scrollTo(0) }
-    // Where the section tabs sit in the page, so opening one can bring the list into view.
-    var tabsY by remember { mutableStateOf(0) }
     val density = androidx.compose.ui.platform.LocalDensity.current
     // Opening a section never scrolls: the chart stays where it is and the list opens under it.
     Column(Modifier.weight(1f).then(if (scrolls) Modifier.verticalScroll(pageScroll) else Modifier)) {
@@ -502,8 +531,9 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
                     fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                 Icon(Icons.Filled.ArrowDropDown, "Switch account", tint = C.muted, modifier = Modifier.size(16.dp))
             }
-            HeadStat("OI", "$" + fmtCompact(s?.openInterestUsd))
-            HeadStat("OI 24h", fmtPct(oiChg), pnlColor(oiChg))
+            // The OI figures open the open-interest sheet (tap again to close it).
+            HeadStat("OI", "$" + fmtCompact(s?.openInterestUsd)) { tab = if (tab == TAB_OI) -1 else TAB_OI }
+            HeadStat("OI 24h", fmtPct(oiChg), pnlColor(oiChg)) { tab = if (tab == TAB_OI) -1 else TAB_OI }
             HeadStat("Funding", fmtFunding(s?.fundingRate) +
                 (s?.nextFundingTime?.let { " · " + fmtCountdown(it - now) } ?: ""), pnlColor(s?.fundingRate))
             HeadStat("Vol 24h", "$" + fmtCompact(s?.dayNtlVlm))
@@ -516,25 +546,18 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
 
         var barOpen by remember { mutableStateOf(repo.prefs.indBarOpen) }
         var crossKey by remember { mutableStateOf(0) }
-        // Toolbar: view switch and intervals. The bottom bar's Trade button switches the layout.
+        // Toolbar: indicator switch and intervals. The bottom bar's Trade button switches the layout.
         if (mini) IntervalRow(interval, 11.sp, Modifier.fillMaxWidth().padding(horizontal = 6.dp)) { interval = it; repo.prefs.lastInterval = it }
         else Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 4.dp, top = 2.dp, bottom = 1.dp), verticalAlignment = Alignment.CenterVertically) {
-            // Tapping Chart again folds the indicator row up or down.
-            ViewChip("Chart", Icons.Filled.CandlestickChart, view == 0, trailing = if (view == 0) (if (barOpen) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown) else null) {
-                if (view == 0) { barOpen = !barOpen; repo.prefs.indBarOpen = barOpen } else viewPick = 0
+            // Tapping Chart folds the indicator row up or down. Depth, OI and order flow are tabs under the chart.
+            ViewChip("Chart", Icons.Filled.CandlestickChart, true, trailing = if (barOpen) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown) {
+                barOpen = !barOpen; repo.prefs.indBarOpen = barOpen
             }
-            ViewChip("Depth", Icons.Filled.StackedLineChart, view == 2) { viewPick = 2 }
-            ViewChip("Data", Icons.Filled.Insights, view == 1) { viewPick = 1 }
-            // Order-flow bubbles: still an alpha, only when switched on under Settings > About.
-            if (repo.prefs.showFlowChart) ViewChip("Flow α", Icons.Filled.BubbleChart, view == 3) { viewPick = 3 }
-            else if (view == 3) viewPick = 0
-            // The intervals take all the width left after the view chips (a spacer used to claim half of it).
-            if (view == 0) IntervalRow(interval, 12.sp, Modifier.weight(1f).padding(start = 4.dp)) { interval = it; repo.prefs.lastInterval = it }
-            else Spacer(Modifier.weight(1f))
+            IntervalRow(interval, 12.sp, Modifier.weight(1f).padding(start = 4.dp)) { interval = it; repo.prefs.lastInterval = it }
         }
         // Indicator toggles sit above the chart so the plot stays clean. The tools button folds the bar away;
         // which toggles appear is set in Settings.
-        androidx.compose.animation.AnimatedVisibility(view == 0 && barOpen && !mini,
+        androidx.compose.animation.AnimatedVisibility(barOpen && !mini,
             enter = androidx.compose.animation.expandVertically() + androidx.compose.animation.fadeIn(),
             exit = androidx.compose.animation.shrinkVertically() + androidx.compose.animation.fadeOut()) {
         Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 2.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -580,7 +603,7 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
         }
         val screenH = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp
         val chartH = (screenH * if (compact) 0.47f else 0.54f).dp
-        // Nothing open below: the chart stretches down to the section tabs.
+        // On the Chart view the chart always stretches down to the section tabs.
         // The chart glides between its sizes (Chart, Trade, a section open) instead of jumping. While it
         // fills the screen its height is noted, so the glide back knows where to end before it lets go.
         val wantFill = mini || (!compact && !scrolls)
@@ -590,27 +613,87 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
         val fillNow = wantFill && (fillDp == null || animH == goal)
         val sized = if (fillNow) Modifier.fillMaxWidth().weight(1f).onSizeChanged { fillDp = with(density) { it.height.toDp() } }
             else Modifier.fillMaxWidth().height(animH)
-        run {
-            when (view) {
-                1 -> TradingData(repo, market, s?.openInterestUsd, mark, oiHere.orEmpty())
-                3 -> FlowChart(repo, key, sized.padding(start = 2.dp, top = 2.dp))
-                2 -> DepthChart(book, sized.padding(horizontal = 8.dp, vertical = 4.dp))
-                else -> androidx.compose.runtime.key(market.marketId, interval) { CandleChart(
-                    chartCandles.orEmpty().withLive(live), chartLines,
-                    sized.padding(start = 2.dp, top = 2.dp),
-                    // The mini window keeps to candles and your own lines.
-                    showVp = showVp && !mini,
-                    showPoc = showPoc && !mini,
-                    vpSince = if (interval in listOf("1m", "5m", "15m", "1h")) Opens.dayStart() else null,
-                    sessions = sessOpts.takeIf { !mini },
-                    crossKey = crossKey,
-                    fills = fillMarks,
-                    compactAxis = mini,
-                    liq = liqOv.takeIf { !mini },
-                    npocs = npocs,
-                ) }
+        // The sheet's lists, worked out here so the tabs under the chart can show their counts.
+        val allPositions = scoped.flatMap { it.positions.values }.byFocus(market.marketId, marks)
+        val allOrders = scoped.flatMap { a -> a.orders.values.map { a to it } }
+        var ordersAll by remember { mutableStateOf(repo.prefs.ordersAllMarkets) }
+        val shownOrders = allOrders.filter { (_, o) -> ordersAll || o.marketId == market.marketId || o.symbol.equals(market.symbol, true) }
+            .sortedWith(compareByDescending<Pair<com.alex.mfppro.data.AccountState, com.alex.mfppro.data.Order>> { it.second.marketId == market.marketId }.thenBy { it.second.symbol })
+        Box(sized) {
+            androidx.compose.runtime.key(market.marketId, interval) { CandleChart(
+                chartCandles.orEmpty().withLive(live), chartLines,
+                Modifier.fillMaxSize().padding(start = 2.dp, top = 2.dp),
+                // The mini window keeps to candles and your own lines.
+                showVp = showVp && !mini,
+                showPoc = showPoc && !mini,
+                vpSince = vpSince,
+                sessions = sessOpts.takeIf { !mini },
+                crossKey = crossKey,
+                fills = fillMarks,
+                compactAxis = mini,
+                liq = liqOv.takeIf { !mini },
+                npocs = npocs,
+            ) }
+            // The open section: slides up over the lower part of the chart and scrolls inside itself.
+            // It keeps its last content while it slides away.
+            var lastTab by remember { mutableStateOf(0) }
+            if (tab >= 0) lastTab = tab
+            val sheetFrac by androidx.compose.animation.core.animateFloatAsState(if (sheetTall) 0.86f else 0.52f, androidx.compose.animation.core.tween(220), label = "sheet")
+            androidx.compose.animation.AnimatedVisibility(
+                tab >= 0 && !compact && !mini, Modifier.align(Alignment.BottomCenter),
+                enter = androidx.compose.animation.slideInVertically(androidx.compose.animation.core.tween(220)) { it } + androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(120)),
+                exit = androidx.compose.animation.slideOutVertically(androidx.compose.animation.core.tween(180)) { it } + androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(180)),
+            ) {
+                Column(Modifier.fillMaxWidth().fillMaxHeight(sheetFrac).clip(RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp)).background(C.bg)
+                    .border(1.dp, C.line, RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp))
+                    // Swallows taps so they don't reach the chart underneath.
+                    .pointerInput(Unit) { detectTapGestures { } }) {
+                    SheetHandle(sheetTall, onTall = { sheetTall = it }, onClose = { tab = -1 })
+                    Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())) {
+                        when (lastTab) {
+                            TAB_POS -> Column(Modifier.padding(top = 2.dp)) {
+                                if (allPositions.isEmpty()) Text("No open positions", color = C.muted, fontSize = 13.sp, modifier = Modifier.padding(16.dp, 10.dp))
+                                allPositions.forEach { p -> androidx.compose.runtime.key(p.id) {
+                                    val pm = marks[p.feedKey]
+                                    Column(Modifier.padding(horizontal = 8.dp, vertical = 3.dp).clip(RoundedCornerShape(12.dp)).background(C.panel)) {
+                                        val br = accounts[p.accountId]?.let { a -> pm?.let { mk -> riskOf(a, marks).room?.let { breachPrice(p, mk, it) } } }
+                                        PositionRow(p, pm, accounts[p.accountId]?.let(::accountName) ?: "", showAccount = multi, breach = br, venueMark = venue[p.feedKey], tp = repo.exitPrice(p, "tp"), sl = repo.exitPrice(p, "sl"), market = repo.market(p.marketId)) { repo.setTradeAccount(p.accountId); onPickMarket(p.marketId) }
+                                        QuickClose(repo, p, pm)
+                                    }
+                                } }
+                                Spacer(Modifier.height(8.dp))
+                            }
+                            TAB_ORDERS -> Column {
+                                Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 10.dp, top = 2.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(if (showAll) "All active accounts" else tradeAcc?.let(::accountName) ?: "", color = C.muted, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                                    // This market or every market.
+                                    MiniSwitch(market.symbol, "All", !ordersAll) { ordersAll = !it; repo.prefs.ordersAllMarkets = ordersAll }
+                                }
+                                if (shownOrders.isEmpty()) Text(if (ordersAll) "No open orders" else "No open ${market.symbol} orders", color = C.muted, fontSize = 13.sp, modifier = Modifier.padding(16.dp, 10.dp))
+                                shownOrders.forEach { (a, o) -> androidx.compose.runtime.key(o.id) { OrderRow(repo, o, if (multi) accountName(a) else "") } }
+                                Spacer(Modifier.height(8.dp))
+                            }
+                            TAB_OI -> TradingData(repo, market, s?.openInterestUsd, mark, oiHere.orEmpty())
+                            TAB_FLOW -> Column {
+                                // Everything about the book and the tape in one place.
+                                val views = listOf("Book", "Trades", "Depth") + if (repo.prefs.showFlowChart) listOf("Bubbles α") else emptyList()
+                                val fv = flowView.coerceIn(0, views.size - 1)
+                                Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    views.forEachIndexed { i, name -> Seg(name, fv == i, C.accent) { flowView = i } }
+                                }
+                                when (fv) {
+                                    1 -> TradesTape(repo, market)
+                                    2 -> { DepthChart(book, Modifier.fillMaxWidth().height(220.dp).padding(horizontal = 8.dp, vertical = 4.dp)); TopOfBook(book) }
+                                    // Order-flow bubbles: still an alpha, only when switched on under Settings > About.
+                                    3 -> { FlowChart(repo, key, Modifier.fillMaxWidth().height(280.dp).padding(start = 2.dp, top = 2.dp)); TopOfBook(book) }
+                                    else -> OrderBook(repo, key) { px, bid -> OrderPanel.open = market.marketId to TicketRequest(buy = bid, limitPrice = px) }
+                                }
+                            }
+                            else -> FillsTab(repo, tradeAcc, market, onPickMarket)
+                        }
+                    }
+                }
             }
-            if ((view == 2 || view == 3) && !compact && !mini) TopOfBook(book)
         }
         // Position management: one-tap open, reduce and close, then every open
         // position on the trading account whatever market the chart shows.
@@ -637,41 +720,8 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
             }
         }
 
-        val allPositions = scoped.flatMap { it.positions.values }.byFocus(market.marketId, marks)
-        val allOrders = scoped.flatMap { a -> a.orders.values.map { a to it } }
-        var ordersAll by remember { mutableStateOf(repo.prefs.ordersAllMarkets) }
-        val shownOrders = allOrders.filter { (_, o) -> ordersAll || o.marketId == market.marketId || o.symbol.equals(market.symbol, true) }
-            .sortedWith(compareByDescending<Pair<com.alex.mfppro.data.AccountState, com.alex.mfppro.data.Order>> { it.second.marketId == market.marketId }.thenBy { it.second.symbol })
-        if (!compact && !mini) Box(Modifier.onGloballyPositioned { tabsY = it.positionInParent().y.toInt() }) {
-            PillTabs(listOf("Positions" to allPositions.size, "Orders" to shownOrders.size, "Fills" to 0, "Book" to 0, "Trades" to 0), tab) { tab = if (tab == it) -1 else it }
-        }
-        if (!compact && !mini && tab >= 0) when (tab) {
-            0 -> Column(Modifier.padding(top = 4.dp)) {
-                if (allPositions.isEmpty()) Text("No open positions", color = C.muted, fontSize = 13.sp, modifier = Modifier.padding(16.dp, 10.dp))
-                allPositions.forEach { p -> androidx.compose.runtime.key(p.id) {
-                    val pm = marks[p.feedKey]
-                    Column(Modifier.padding(horizontal = 8.dp, vertical = 3.dp).clip(RoundedCornerShape(12.dp)).background(C.panel)) {
-                        val br = accounts[p.accountId]?.let { a -> pm?.let { mk -> riskOf(a, marks).room?.let { breachPrice(p, mk, it) } } }
-                        PositionRow(p, pm, accounts[p.accountId]?.let(::accountName) ?: "", showAccount = multi, breach = br, venueMark = venue[p.feedKey], tp = repo.exitPrice(p, "tp"), sl = repo.exitPrice(p, "sl"), market = repo.market(p.marketId)) { repo.setTradeAccount(p.accountId); onPickMarket(p.marketId) }
-                        QuickClose(repo, p, pm)
-                    }
-                } }
-                Spacer(Modifier.height(8.dp))
-            }
-            1 -> Column {
-                Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 10.dp, top = 6.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (showAll) "All active accounts" else tradeAcc?.let(::accountName) ?: "", color = C.muted, fontSize = 11.sp, modifier = Modifier.weight(1f))
-                    // This market or every market.
-                    MiniSwitch(market.symbol, "All", !ordersAll) { ordersAll = !it; repo.prefs.ordersAllMarkets = ordersAll }
-                }
-                if (shownOrders.isEmpty()) Text(if (ordersAll) "No open orders" else "No open ${market.symbol} orders", color = C.muted, fontSize = 13.sp, modifier = Modifier.padding(16.dp, 10.dp))
-                shownOrders.forEach { (a, o) -> androidx.compose.runtime.key(o.id) { OrderRow(repo, o, if (multi) accountName(a) else "") } }
-                Spacer(Modifier.height(8.dp))
-            }
-            2 -> FillsTab(repo, tradeAcc, market, onPickMarket)
-            3 -> OrderBook(repo, key) { px, bid -> OrderPanel.open = market.marketId to TicketRequest(buy = bid, limitPrice = px) }
-            else -> TradesTape(repo, market)
-        }
+        // One strip for everything about this market: tap a tab to open its sheet, tap it again to close.
+        if (!compact && !mini) PillTabs(listOf("Positions" to allPositions.size, "Orders" to shownOrders.size, "OI" to 0, "Flow" to 0, "Fills" to 0), tab) { tab = if (tab == it) -1 else it }
     }
         // No sticky position bar: the positions list is right below the chart.
     }
@@ -681,7 +731,7 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
     if (landscape) {
         val lc = chartCandles.orEmpty().withLive(live)
         val lines = chartLines
-        val since = if (interval in listOf("1m", "5m", "15m", "1h")) Opens.dayStart() else null
+        val since = vpSince
         androidx.compose.runtime.SideEffect {
             Overlay.content = {
                 LandscapeChart(market.symbol, interval, { interval = it; repo.prefs.lastInterval = it }, lc, lines, showVp, showPoc, since, sessOpts, liqOv, npocs) { landscape = false }
@@ -723,6 +773,33 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
     if (picker) MarketPicker(repo, markets, classes, onDismiss = { picker = false }) { picker = false; onPickMarket(it.marketId) }
 }
 
+// Sections under the chart, in tab order.
+private const val TAB_POS = 0
+private const val TAB_ORDERS = 1
+private const val TAB_OI = 2
+private const val TAB_FLOW = 3
+
+/** The sheet's grip: tap to switch between half and tall, drag up for tall, drag down to shrink and then close. */
+@Composable
+private fun SheetHandle(tall: Boolean, onTall: (Boolean) -> Unit, onClose: () -> Unit) {
+    val tallNow by androidx.compose.runtime.rememberUpdatedState(tall)
+    Box(
+        Modifier.fillMaxWidth().height(22.dp)
+            .pointerInput(Unit) { detectTapGestures { onTall(!tallNow) } }
+            .pointerInput(Unit) {
+                var moved = 0f
+                detectVerticalDragGestures(
+                    onDragStart = { moved = 0f },
+                    onDragEnd = {
+                        val step = 24.dp.toPx()
+                        if (moved < -step) onTall(true) else if (moved > step) { if (tallNow) onTall(false) else onClose() }
+                    },
+                ) { _, dy -> moved += dy }
+            },
+        contentAlignment = Alignment.Center,
+    ) { Box(Modifier.width(36.dp).height(4.dp).clip(RoundedCornerShape(50)).background(C.line)) }
+}
+
 /** A chart-box action waiting for confirmation. */
 private class ChartAsk(val title: String, val headline: String, val color: Color, val rows: List<ConfirmRow>, val confirm: String, val run: suspend () -> Unit) {
     /** The button that backs out; "Keep" when the action itself is a cancel. */
@@ -741,8 +818,8 @@ private val PIVOT_S = Color(0xFF4ADE80)
 private val PIVOT_P = Color(0xFFFBBF24)
 
 @Composable
-private fun HeadStat(label: String, value: String, color: Color = C.text) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
+private fun HeadStat(label: String, value: String, color: Color = C.text, onClick: (() -> Unit)? = null) {
+    Row(if (onClick != null) Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClick = onClick).padding(vertical = 2.dp) else Modifier, verticalAlignment = Alignment.CenterVertically) {
         Text(label, color = C.muted, fontSize = 10.sp)
         Spacer(Modifier.width(5.dp))
         Text(value, style = num.copy(fontSize = 11.sp, color = color), maxLines = 1)

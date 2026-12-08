@@ -222,6 +222,14 @@ class RestApi(private val http: OkHttpClient) {
     suspend fun allVenues(): List<Market> =
         get<DataList<Market>>(null, "/v1/markets?venues=all").data
 
+    /**
+     * Economic calendar (read scope is enough). [earningsSymbol] adds one listed stock's upcoming
+     * earnings; a symbol that is no stock market is refused with `invalid_earnings_symbol`.
+     */
+    suspend fun economicCalendar(key: String, earningsSymbol: String? = null): EconCalendar =
+        get<DataOne<EconCalendar>>(key, "/v1/economic-calendar" +
+            (earningsSymbol?.let { "?earnings_symbol=" + java.net.URLEncoder.encode(it, "UTF-8") } ?: "")).data
+
     private suspend inline fun <reified T> get(key: String?, path: String, prio: GetPriority = GetPriority.Other): T {
         if (key != null) GetBudget.acquire(key, prio)
         return withContext(Dispatchers.IO) {

@@ -372,33 +372,47 @@ fun CandleChart(
                     val bw = max(1f, barW * 0.7f)
                     drawRect(col, Offset(x - bw / 2, top), Size(bw, h))
                 }
-                // Your fills: buys as ▲ under the candle, sells as ▼ over it; several on one candle stack outward.
+                // Your fills: buys as ▲ under the candle, sells as ▼ over it. One marker per candle and side;
+                // several fills on it (a big order filled in pieces) show as a count beside it, not a column of arrows.
                 if (fills.isNotEmpty() && slice.size >= 2) {
                     val first = slice.first().openTime
                     // The last bar's span from the bar before it; for a month or a gap that's only a guess,
                     // so fills are placed by searching the bars' own open times, not by dividing.
                     val lastStep = (slice[slice.size - 1].openTime - slice[slice.size - 2].openTime).coerceAtLeast(1)
                     val tri = max(4.dp.toPx(), min(barW * 0.45f, 7.dp.toPx()))
-                    val stack = HashMap<Pair<Int, Boolean>, Int>()
+                    val counts = LinkedHashMap<Pair<Int, Boolean>, Int>()
                     for (f in fills) {
                         if (f.time < first || f.time >= slice.last().openTime + lastStep) continue
                         // Last bar opening at or before the fill.
                         val found = slice.binarySearchBy(f.time) { it.openTime }
                         val i = (if (found >= 0) found else -found - 2).coerceIn(0, slice.size - 1)
+                        counts.merge(i to f.buy, 1, Int::plus)
+                    }
+                    val countStyle = axisStyle.copy(fontSize = 9.sp)
+                    for ((k, n) in counts) {
+                        val (i, buy) = k
                         val c = slice[i]
                         val x = chartW - (slice.size - i + gap) * barW + barW / 2
-                        val n = stack.merge(i to f.buy, 1, Int::plus)!! - 1
-                        val pad = 4.dp.toPx() + n * (tri * 1.6f)
+                        val pad = 4.dp.toPx()
+                        val col = if (buy) C.up else C.down
                         val path = androidx.compose.ui.graphics.Path()
-                        if (f.buy) {
+                        // Vertical centre of the triangle, for the count beside it.
+                        val mid: Float
+                        if (buy) {
                             val yTop = y(c.l) + pad
                             path.moveTo(x, yTop); path.lineTo(x - tri, yTop + tri * 1.4f); path.lineTo(x + tri, yTop + tri * 1.4f)
+                            mid = yTop + tri * 0.7f
                         } else {
                             val yBot = y(c.h) - pad
                             path.moveTo(x, yBot); path.lineTo(x - tri, yBot - tri * 1.4f); path.lineTo(x + tri, yBot - tri * 1.4f)
+                            mid = yBot - tri * 0.7f
                         }
                         path.close()
-                        drawPath(path, if (f.buy) C.up else C.down)
+                        drawPath(path, col)
+                        if (n > 1) {
+                            val t = tm.measure(n.toString(), countStyle.copy(color = col))
+                            drawText(t, topLeft = Offset(x + tri + 2.dp.toPx(), mid - t.size.height / 2f))
+                        }
                     }
                 }
             }
