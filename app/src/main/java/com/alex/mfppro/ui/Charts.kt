@@ -333,6 +333,7 @@ fun CandleChart(
 
             clipRect(0f, 0f, chartW, chartH) {
                 sessions?.let { sessions(slice, { i -> chartW - (slice.size - i + gap) * barW + barW / 2 }, barW, chartH, it, tm, future = gap + 2) }
+                sessions?.let { sessionLiqs(it.liqs, slice, chartW - (slice.size + gap) * barW, barW, chartW, y, tm, it.cfg.labels) }
                 if (showVp) volumeProfile(candles, slice, vpSince, chartW, y)
                 liq?.let { lq ->
                     // Untouched liquidity as heat along the right edge: long liquidations red below, short green above.

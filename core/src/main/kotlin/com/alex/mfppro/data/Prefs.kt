@@ -344,11 +344,42 @@ class Prefs(private val secure: KvStore, private val plain: KvStore) {
     /** Puts every indicator fine-tuning setting back to its default (not which indicators are on). */
     fun resetIndicatorTuning() = plain.edit().apply {
         listOf("liq_tiers", "liq_base", "liq_length", "liq_mmr", "liq_history", "liq_events", "liq_heat", "liq_bands",
-            "vp_range", "naked_pocs", "opens_day", "opens_week", "opens_month", "opens_ny_mid", "prev_day", "fade_pct").forEach(::remove)
+            "vp_range", "naked_pocs", "opens_day", "opens_week", "opens_month", "opens_ny_mid", "prev_day", "fade_pct",
+            "sess_off", "sess_band", "sess_labels", "sess_liqs", "sess_liq_src", "sess_liq_keep", "sess_liq_taken").forEach(::remove)
     }.apply()
     var killzones: Boolean
         get() = plain.getBoolean("killzones", true)
         set(v) = plain.edit().putBoolean("killzones", v).apply()
+
+    // Session and killzone tuning (see Killzones.Settings). Defaults draw what the chart always drew.
+    /** Ids of the killzones and market sessions switched off one by one. */
+    var sessOff: Set<String>
+        get() = (plain.getString("sess_off", null) ?: "").split(',').filter { it.isNotBlank() }.toSet()
+        set(v) = plain.edit().putString("sess_off", v.sorted().joinToString(",")).apply()
+    /** A faint band down the whole chart instead of the thin strip. */
+    var sessBand: Boolean
+        get() = plain.getBoolean("sess_band", false)
+        set(v) = plain.edit().putBoolean("sess_band", v).apply()
+    var sessLabels: Boolean
+        get() = plain.getBoolean("sess_labels", true)
+        set(v) = plain.edit().putBoolean("sess_labels", v).apply()
+    /** Session highs and lows: each finished window's high and low until price takes them. */
+    var sessLiqs: Boolean
+        get() = plain.getBoolean("sess_liqs", false)
+        set(v) = plain.edit().putBoolean("sess_liqs", v).apply()
+    /** Which windows give session highs and lows: "kz", "mkt" or "both". */
+    var sessLiqSource: String
+        get() = plain.getString("sess_liq_src", null) ?: "kz"
+        set(v) = plain.edit().putString("sess_liq_src", v).apply()
+    var sessLiqKeep: Int
+        get() = plain.getInt("sess_liq_keep", 2).coerceIn(1, 10)
+        set(v) = plain.edit().putInt("sess_liq_keep", v).apply()
+    /** Keep taken session highs and lows, faint, ending where they were taken. */
+    var sessLiqTaken: Boolean
+        get() = plain.getBoolean("sess_liq_taken", false)
+        set(v) = plain.edit().putBoolean("sess_liq_taken", v).apply()
+
+    fun sessionSettings() = Killzones.Settings(sessOff, sessBand, sessLabels, sessLiqs, sessLiqSource, sessLiqKeep, sessLiqTaken)
 
     var largeOnly: Boolean
         get() = plain.getBoolean("large_only", false)

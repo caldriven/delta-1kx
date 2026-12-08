@@ -20,21 +20,93 @@ object Killzones {
     val TOKYO: ZoneId = ZoneId.of("Asia/Tokyo")
 
     /** A daily window [startMin, endMin) in [zone] (end may pass midnight). [weekdays]: Mon–Fri only. */
-    data class Window(val id: String, val name: String, val short: String, val zone: ZoneId, val startMin: Int, val endMin: Int, val weekdays: Boolean, val rgb: Long) {
+    data class Window(val id: String, val name: String, val short: String, val zone: ZoneId, val startMin: Int, val endMin: Int, val weekdays: Boolean, val rgb: Long,
+                      /** Name on the session high/low lines ("Asia H"). */ val tag: String = short) {
         val lengthMin get() = ((endMin - startMin) + 1440) % 1440 + if (endMin == startMin) 1440 else 0
     }
 
     val KILLZONES = listOf(
-        Window("asia", "Asia killzone", "Asia KZ", NY, 20 * 60, 0, weekdays = false, rgb = 0xFF7986CB),
-        Window("london", "London killzone", "London KZ", LONDON, 7 * 60, 10 * 60, weekdays = false, rgb = 0xFF4FC3F7),
-        Window("nyam", "New York AM killzone", "NY AM KZ", NY, 7 * 60, 10 * 60, weekdays = false, rgb = 0xFF4DB6AC),
-        Window("ldnclose", "London close killzone", "LDN close KZ", NY, 10 * 60, 12 * 60, weekdays = false, rgb = 0xFFAED581),
+        Window("asia", "Asia killzone", "Asia KZ", NY, 20 * 60, 0, weekdays = false, rgb = 0xFF7986CB, tag = "Asia"),
+        Window("london", "London killzone", "London KZ", LONDON, 7 * 60, 10 * 60, weekdays = false, rgb = 0xFF4FC3F7, tag = "LDN KZ"),
+        Window("nyam", "New York AM killzone", "NY AM KZ", NY, 7 * 60, 10 * 60, weekdays = false, rgb = 0xFF4DB6AC, tag = "NY AM"),
+        Window("ldnclose", "London close killzone", "LDN close KZ", NY, 10 * 60, 12 * 60, weekdays = false, rgb = 0xFFAED581, tag = "LDN close"),
     )
     val MARKETS = listOf(
         Window("tokyo", "Tokyo", "Tokyo", TOKYO, 9 * 60, 15 * 60, weekdays = true, rgb = 0xFF7986CB),
         Window("londonmkt", "London", "London", LONDON, 8 * 60, 16 * 60 + 30, weekdays = true, rgb = 0xFF4FC3F7),
-        Window("nymkt", "New York", "New York", NY, 9 * 60 + 30, 16 * 60, weekdays = true, rgb = 0xFF4DB6AC),
+        Window("nymkt", "New York", "New York", NY, 9 * 60 + 30, 16 * 60, weekdays = true, rgb = 0xFF4DB6AC, tag = "NY"),
     )
+
+    /**
+     * How the session overlays look, shared by both apps. Defaults draw what the chart always drew:
+     * every window, as strips, named, and no session highs and lows.
+     * - [off]: ids of the windows switched off one by one.
+     * - [band]: a faint band down the whole chart instead of the thin strip.
+     * - [liqs]: each finished session's high and low, running on until price trades through them.
+     *   [liqSource] "kz" (killzones), "mkt" (market hours) or "both"; [liqKeep] sessions back per window;
+     *   [liqTaken] keeps lines already taken, faint, ending where they were taken.
+     */
+    data class Settings(
+        val off: Set<String> = emptySet(),
+        val band: Boolean = false,
+        val labels: Boolean = true,
+        val liqs: Boolean = false,
+        val liqSource: String = "kz",
+        val liqKeep: Int = 2,
+        val liqTaken: Boolean = false,
+    ) {
+        fun on(w: Window) = w.id !in off
+        val liqWindows: List<Window>
+            get() = when (liqSource) { "mkt" -> MARKETS; "both" -> KILLZONES + MARKETS; else -> KILLZONES }.filter(::on)
+    }
+
+    /**
+     * A session's high or low: set by the window that ran [start] to [formed], it stands from [formed] until
+     * [end], the open of the bar that traded through it ([taken]) or, untaken, the newest bar.
+     */
+    data class SessionLiq(val window: Window, val high: Boolean, val price: Double, val start: Long, val formed: Long, val end: Long, val taken: Boolean) {
+        val label get() = window.tag + if (high) " H" else " L"
+    }
+
+    /**
+     * Highs and lows of the last [keep] finished occurrences of each of [windows] in [bars] (intraday,
+     * oldest first). A window the bars only partly cover (history starting inside it) is skipped, and so
+     * is the one still running: its high and low aren't set yet.
+     */
+    fun sessionLiqs(bars: List<Candle>, windows: List<Window>, keep: Int = 2): List<SessionLiq> {
+        if (bars.size < 2 || keep <= 0) return emptyList()
+        val step = bars[1].openTime - bars[0].openTime
+        if (step <= 0 || step > 3_600_000L) return emptyList()
+        val out = ArrayList<SessionLiq>()
+        for (w in windows) {
+            val len = w.lengthMin * 60_000L
+            // Bars of each occurrence, by its start; the middle of the bar decides, as on the chart.
+            val occ = LinkedHashMap<Long, IntRange>()
+            for (i in bars.indices) {
+                val mid = bars[i].openTime + step / 2
+                if (progress(w, mid) == null) continue
+                val st = startOf(w, mid)
+                occ[st] = occ[st]?.let { it.first..i } ?: i..i
+            }
+            val done = occ.filter { (st, r) ->
+                bars[r.first].openTime < st + step &&             // covered from its start
+                    bars[r.last].openTime + step >= st + len &&   // and to its end
+                    r.last < bars.size - 1                        // with a bar after it: finished
+            }.entries.toList().takeLast(keep)
+            for ((st, r) in done) {
+                val hi = (r).maxOf { bars[it].h }; val lo = (r).minOf { bars[it].l }
+                val formed = bars[r.last].openTime + step
+                for ((high, px) in listOf(true to hi, false to lo)) {
+                    var end = bars.last().openTime; var taken = false
+                    for (j in r.last + 1 until bars.size) {
+                        if (if (high) bars[j].h > px else bars[j].l < px) { end = bars[j].openTime; taken = true; break }
+                    }
+                    out += SessionLiq(w, high, px, st, formed, end, taken)
+                }
+            }
+        }
+        return out
+    }
 
     /** Start of the occurrence of [w] that contains [t] or began most recently before it. */
     fun startOf(w: Window, t: Long): Long {

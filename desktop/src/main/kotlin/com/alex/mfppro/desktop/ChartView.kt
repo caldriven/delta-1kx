@@ -77,6 +77,7 @@ private class Calc(
     val compression: Double?,
     val npocs: List<Pair<Long, Double>>,
     val levels: List<Killzones.Level>,
+    val sessLiqs: List<Killzones.SessionLiq>,
 )
 
 private fun calc(bars: List<Candle>, days: List<Candle>, ind: Ind): Calc {
@@ -97,6 +98,9 @@ private fun calc(bars: List<Candle>, days: List<Candle>, ind: Ind): Calc {
                 Killzones.Kind.NY_MIDNIGHT -> ind.opensNyMid; Killzones.Kind.PDH, Killzones.Kind.PDL -> ind.prevDay
             }
         } else emptyList(),
+        sessLiqs = ind.sessSettings.let { ss ->
+            if (ss.liqs) Killzones.sessionLiqs(bars, ss.liqWindows, ss.liqKeep).filter { ss.liqTaken || !it.taken } else emptyList()
+        },
     )
 }
 
@@ -282,19 +286,40 @@ fun ChartView(
                         val x = xOf(i) - slot / 2
                         for (k in windows.indices) {
                             val isKz = k < Killzones.KILLZONES.size
-                            if (p[k] < 0 || (isKz && !ind.killzones) || (!isKz && !ind.markets)) continue
+                            if (p[k] < 0 || (isKz && !ind.killzones) || (!isKz && !ind.markets) || windows[k].id in ind.sessOff) continue
                             val col = Color(windows[k].rgb)
-                            // Light at the start of the window, full colour at its end.
-                            val a = 0.25f + 0.7f * p[k]
                             val top = if (isKz) plotH - stripH else 0f
-                            drawRect(col.copy(alpha = a), Offset(x, top), Size(slot + 0.5f, stripH))
+                            // A faint band behind the candles, or a strip light at the start of the window and full colour at its end.
+                            if (ind.sessBand) drawRect(col.copy(alpha = 0.07f), Offset(x, 0f), Size(slot + 0.5f, plotH))
+                            else drawRect(col.copy(alpha = 0.25f + 0.7f * p[k]), Offset(x, top), Size(slot + 0.5f, stripH))
                             val prev = if (i > 0) prog(bars[i - 1].openTime)[k] else -1f
-                            if (prev < 0) {
+                            if (prev < 0 && ind.sessLabels) {
                                 val r = tm.measure(windows[k].short, labelStyle.copy(color = col.copy(alpha = 0.85f)))
                                 val room = windows[k].lengthMin * 60_000f / step * slot
-                                if (room > r.size.width + px(6f)) drawText(r, topLeft = Offset(x + px(2f), if (isKz) top - r.size.height - px(1f) else stripH + px(1f)))
+                                // Bands are named along the top: market hours, then killzones under them.
+                                val ly = when {
+                                    ind.sessBand -> px(2f) + if (isKz) r.size.height.toFloat() else 0f
+                                    isKz -> top - r.size.height - px(1f)
+                                    else -> stripH + px(1f)
+                                }
+                                if (room > r.size.width + px(6f)) drawText(r, topLeft = Offset(x + px(2f), ly))
                             }
                         }
+                    }
+                }
+
+                // ---- session highs and lows: from the end of the session to the candle that took them --
+                if (intraday) for (l in c.sessLiqs) {
+                    if (l.price !in lo..hi) continue
+                    val x0 = xAt(l.formed)
+                    val x1 = if (l.taken) xAt(l.end) + slot / 2 else plotW
+                    if (x1 <= 0f || x0 >= plotW || x1 <= x0) continue
+                    val col = Color(l.window.rgb).copy(alpha = if (l.taken) 0.3f else 0.8f)
+                    drawLine(col, Offset(x0.coerceAtLeast(0f), y(l.price)), Offset(x1, y(l.price)), if (l.taken) 1f else px(1.2f), pathEffect = dash)
+                    if (ind.sessLabels) {
+                        val r = tm.measure(l.label, TextStyle(fontFamily = Inter, fontSize = 9.sp, fontWeight = FontWeight.SemiBold, color = col))
+                        val lx = x0.coerceAtLeast(0f) + px(2f)
+                        if (lx + r.size.width < x1) drawText(r, topLeft = Offset(lx, if (l.high) y(l.price) - r.size.height - 1f else y(l.price) + 1f))
                     }
                 }
 
