@@ -514,6 +514,13 @@ class Prefs(private val secure: KvStore, private val plain: KvStore) {
     var analysisView: String
         get() = plain.getString("analysis_view", "CORR") ?: "CORR"
         set(v) = plain.edit().putString("analysis_view", v).apply()
+    /** Calendar: lowest impact listed (3 high, 2 medium, 0 all) and "restricted releases only". */
+    var calImpact: Int
+        get() = plain.getInt("cal_impact", 2)
+        set(v) = plain.edit().putInt("cal_impact", v).apply()
+    var calRestricted: Boolean
+        get() = plain.getBoolean("cal_restricted", false)
+        set(v) = plain.edit().putBoolean("cal_restricted", v).apply()
     var pairScan: String
         get() = plain.getString("pair_scan", "T20") ?: "T20"
         set(v) = plain.edit().putString("pair_scan", v).apply()
