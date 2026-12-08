@@ -572,7 +572,7 @@ private fun PnlPage(repo: Repo, accountId: String?, ask: () -> Unit) {
         if (accountId == null) p.notifyDefaults = v else p.setNotifyOverride(accountId, v)
     }
     Section("PnL steps", PNL, Icons.Filled.Bolt) {
-        Toggle("Notify on PnL steps", "Each open position, every time its PnL moves a step", r.pnl, PNL) { save(r.copy(pnl = it)); if (it) ask() }
+        Toggle("Notify on PnL steps", "Each open position, when its PnL reaches a new level. Never twice in a row for one level, and once per level per 5 min", r.pnl, PNL) { save(r.copy(pnl = it)); if (it) ask() }
     }
     if (!r.pnl) return
 

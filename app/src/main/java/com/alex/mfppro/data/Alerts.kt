@@ -31,6 +31,8 @@ private const val CH_AWAY = "while_away"
 private const val AWAY_ID = 9_100
 /** Live summary (the monitor's foreground notification) and one ongoing notification per position under it. */
 private const val GROUP_POSITIONS = "com.alex.mfppro.POSITIONS"
+/** A PnL step level that already notified stays quiet this long. */
+private const val STEP_QUIET_MS = 5 * 60_000L
 private const val MONITOR_ID = 42
 
 /**
@@ -157,7 +159,10 @@ class AlertMonitor(private val ctx: Context, private val repo: Repo) {
     private val breached = HashSet<String>()
     private val marginHigh = HashSet<String>()
     // Last PnL step seen, keyed "kind|positionId" (u = $, p = % of position, e = % of equity, r = % of loss limit).
-    private val steps = HashMap<String, Long>()
+    // In step units; whole once a level has been reached, fractional on first sight.
+    private val steps = HashMap<String, Double>()
+    // When each level last spoke, keyed "kind|positionId|level".
+    private val stepSpoke = HashMap<String, Long>()
 
     private fun onFill(f: Fill, away: Boolean = false) {
         val p = repo.prefs.notifyFor(f.accountId)
@@ -232,20 +237,28 @@ class AlertMonitor(private val ctx: Context, private val repo: Repo) {
         }
         val open = repo.account.accounts.value.values.flatMap { it.positions.keys }.toSet()
         steps.keys.retainAll { it.substringAfter('|') in open }
+        stepSpoke.keys.retainAll { it.split('|')[1] in open }
     }
 
     /**
-     * Crossed step boundary for [v] in units of [size], or null. First sight only records the step.
-     * Afterwards a step at least one beyond the last notified one (either direction) fires, so PnL
-     * wobbling across a boundary doesn't spam. Returns the boundary value that was crossed.
+     * The step level [v] reached, in units of [size], or null. Only a level other than the last one
+     * counts: a full step away from it, up or down. Wobbling around a level never repeats it, and a level
+     * that already spoke in the last [STEP_QUIET_MS] stays quiet (the state still moves to it), so going
+     * back and forth between two levels speaks once each way. Returns the level's value.
      */
     private fun step(kind: String, id: String, v: Double, size: Double): Double? {
         if (size <= 0) return null
         val key = "$kind|$id"
-        val b = kotlin.math.floor(v / size).toLong()
-        val last = steps[key] ?: run { steps[key] = b; return null }
-        if (b > last || b < last - 1) { steps[key] = b; return (if (b > last) b else b + 1) * size }
-        return null
+        val x = v / size
+        // First sight: between levels, so either neighbour counts as new.
+        val last = steps[key] ?: run { steps[key] = x; return null }
+        val up = kotlin.math.floor(x)
+        val down = kotlin.math.ceil(x)
+        val k = when { up > last -> up; down < last -> down; else -> return null }
+        steps[key] = k
+        val now = System.currentTimeMillis()
+        val spokeAt = stepSpoke.put("$key|${k.toLong()}", now)
+        return if (spokeAt != null && now - spokeAt < STEP_QUIET_MS) null else k * size
     }
 
     private fun trade(id: Int, title: String, text: String, alarm: Boolean = false, sub: String? = null, quiet: Boolean = false) {
@@ -383,14 +396,15 @@ class AlertMonitor(private val ctx: Context, private val repo: Repo) {
 
         /**
          * One position's ongoing notification: side, PnL and return in the title; price and distance to
-         * breach under it; entry, size and TP/SL when expanded; the account as subtext. Tapping opens the position; Close only opens the close confirmation in
+         * breach under it; entry, size and TP/SL when expanded, then the account. Tapping opens the position; Close only opens the close confirmation in
          * the app, it never sends an order itself. Silent on every update.
          */
         fun positionNotification(
             ctx: Context, lp: com.alex.mfppro.widget.LivePos, tp: Double?, sl: Double?, breach: String?, rank: Int,
             fields: Set<String> = setOf("price", "breach", "entry", "value", "exits"),
         ): android.app.Notification {
-            val title = "${lp.name} ${lp.side.lowercase()}  ${com.alex.mfppro.ui.fmtUsd(lp.pnl, true)} (${com.alex.mfppro.widget.fmtRoe(lp.roe)})"
+            // Short enough that PnL and ROE fit collapsed: ▲ long, ▼ short, then leverage.
+            val title = "${lp.name} ${if (lp.p.isLong) "▲" else "▼"}${lp.p.leverage.toInt()}x  ${com.alex.mfppro.ui.fmtUsd(lp.pnl, true)} (${com.alex.mfppro.widget.fmtRoe(lp.roe)})"
             // One idea per line: what is moving now, the position itself, its exits. Collapsed shows the first.
             val lines = listOf(
                 listOfNotNull(
@@ -407,8 +421,9 @@ class AlertMonitor(private val ctx: Context, private val repo: Repo) {
                 .setSmallIcon(com.alex.mfppro.R.drawable.ic_stat_delta1)
                 .setContentTitle(title)
                 .apply { lines.firstOrNull()?.let { setContentText(it) } }
-                .apply { if (lines.size > 1) setStyle(NotificationCompat.BigTextStyle().bigText(lines.joinToString("\n"))) }
-                .setSubText(lp.account)
+                // The account only as the expanded text's last line: as subtext or summary text Samsung puts it
+                // on the collapsed title's line, and a long account name cut the title's PnL and ROE off with "…".
+                .setStyle(NotificationCompat.BigTextStyle().bigText((lines + lp.account).filter { it.isNotBlank() }.joinToString("\n")))
                 .apply { lp.pnl?.let { setColor(if (it >= 0) 0xFF20B26C.toInt() else 0xFFEF454A.toInt()) } }
                 .setGroup(GROUP_POSITIONS)
                 // Largest position first, as on the widget.
@@ -508,7 +523,7 @@ class MonitorService : Service() {
         val room = r.room ?: return null
         val label = r.bindingLabel
         if (room <= 0) return "$label breached"
-        val left = "${com.alex.mfppro.ui.fmtUsd(room)} to $label"
+        val left = "${com.alex.mfppro.ui.fmtUsdWhole(room)} to $label"
         return when (basis) {
             "usd" -> left
             "account" -> {
