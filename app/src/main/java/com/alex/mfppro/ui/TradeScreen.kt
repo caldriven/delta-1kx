@@ -8,6 +8,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import com.alex.mfppro.data.AssetClasses
 import com.alex.mfppro.data.Candle
+import com.alex.mfppro.data.Killzones
 import com.alex.mfppro.data.Opens
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -293,6 +294,7 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
         val heat = repo.prefs.liqHeat
         val history = repo.prefs.liqHistory
         val events = repo.prefs.liqEvents
+        val naked = repo.prefs.nakedPocs
         val (ov, np) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             val ov = if (showLiq && bars.size > 20) {
                 LiqOverlay(
@@ -302,9 +304,15 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
                     com.alex.mfppro.data.Liquidity.compression(bars),
                 )
             } else null
-            ov to if (showPoc && interval in listOf("1m", "5m", "15m", "1h")) com.alex.mfppro.data.VolumeProfile.nakedPocs(bars) else emptyList()
+            ov to if (showPoc && naked && interval in listOf("1m", "5m", "15m", "1h")) com.alex.mfppro.data.VolumeProfile.nakedPocs(bars) else emptyList()
         }
         liqOv = ov; npocs = np
+    }
+    // Where the volume profile starts (Settings > Chart): null = the bars on screen.
+    val vpSince = when (repo.prefs.vpRange) {
+        "visible" -> null
+        "session" -> Opens.dayStart()
+        else -> if (interval in listOf("1m", "5m", "15m", "1h")) Opens.dayStart() else null
     }
     var landscape by rememberSaveable { mutableStateOf(false) }
     // Two separate overlays: market hours (with the weekend band) and killzones.
@@ -373,6 +381,32 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
         })
     // Daily pivots on intraday candles; weekly once a candle is 4h or longer, where daily levels crowd together.
     val weeklyPivots = interval in listOf("4h", "1d", "1w", "1M")
+    // Opens and previous day, as picked in Settings > Chart. Lines further than the fade distance from the price are faint.
+    val openLines = run {
+        val pf = repo.prefs
+        val intraday = interval in listOf("1m", "5m", "15m", "1h")
+        // NY midnight needs intraday bars; previous day high/low comes from the UTC dailies.
+        val nyMid = remember(chartCandles, pf.opensNyMid, intraday) {
+            if (pf.opensNyMid && intraday) Killzones.levels(chartCandles.orEmpty())
+                .lastOrNull { it.current && it.kind == Killzones.Kind.NY_MIDNIGHT }?.price else null
+        }
+        val prev = remember(days, pf.prevDay) { if (pf.prevDay) Killzones.levels(days).filter { it.current } else emptyList() }
+        val fade = pf.fadePct
+        val ref = live ?: mark
+        fun line(px: Double?, col: Color, label: String) = px?.let {
+            val far = fade < 100f && ref != null && kotlin.math.abs(it / ref - 1) * 100 > fade
+            PriceLine(it, if (far) col.copy(alpha = col.alpha * 0.45f) else col, label, ref = true)
+        }
+        fun kind(k: Killzones.Kind, px: Double?) = line(px, Color(k.rgb), k.short)
+        listOfNotNull(
+            line(mOpen.takeIf { pf.opensMonth }, OPEN_M, "M open"),
+            line(wOpen.takeIf { pf.opensWeek }, OPEN_W, "W open"),
+            line(dOpen.takeIf { pf.opensDay }, OPEN_D, "D open"),
+            kind(Killzones.Kind.NY_MIDNIGHT, nyMid),
+            kind(Killzones.Kind.PDH, prev.lastOrNull { it.kind == Killzones.Kind.PDH }?.price),
+            kind(Killzones.Kind.PDL, prev.lastOrNull { it.kind == Killzones.Kind.PDL }?.price),
+        )
+    }
     val pivotLines = if (showPivots) Opens.pivots(days, weeklyPivots, hours)?.let { pv ->
         val tag = if (weeklyPivots) "W" else "D"
         listOf(
@@ -451,11 +485,7 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
                 px.takeIf { it > 0 }?.let { PriceLine(it, PASS, "Pass target", parts = listOfNotNull("Pass target", away(it), "+" + fmtUsd(need), tag.ifBlank { null })) }
             } },
         ) + exitLines
-    } + (if (showOpens && !mini) listOfNotNull(
-        mOpen?.let { PriceLine(it, OPEN_M, "M open", ref = true) },
-        wOpen?.let { PriceLine(it, OPEN_W, "W open", ref = true) },
-        dOpen?.let { PriceLine(it, OPEN_D, "D open", ref = true) },
-    ) else emptyList()) + (if (mini) emptyList() else pivotLines)
+    } + (if (showOpens && !mini) openLines else emptyList()) + (if (mini) emptyList() else pivotLines)
 
     Column(Modifier.fillMaxSize().background(C.bg)) {
     // Chart view scrolls only while a section is open (or on the data view, which is a long list).
@@ -601,7 +631,7 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
                     // The mini window keeps to candles and your own lines.
                     showVp = showVp && !mini,
                     showPoc = showPoc && !mini,
-                    vpSince = if (interval in listOf("1m", "5m", "15m", "1h")) Opens.dayStart() else null,
+                    vpSince = vpSince,
                     sessions = sessOpts.takeIf { !mini },
                     crossKey = crossKey,
                     fills = fillMarks,
@@ -681,7 +711,7 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
     if (landscape) {
         val lc = chartCandles.orEmpty().withLive(live)
         val lines = chartLines
-        val since = if (interval in listOf("1m", "5m", "15m", "1h")) Opens.dayStart() else null
+        val since = vpSince
         androidx.compose.runtime.SideEffect {
             Overlay.content = {
                 LandscapeChart(market.symbol, interval, { interval = it; repo.prefs.lastInterval = it }, lc, lines, showVp, showPoc, since, sessOpts, liqOv, npocs) { landscape = false }

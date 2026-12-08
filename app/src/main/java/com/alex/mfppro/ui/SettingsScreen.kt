@@ -665,33 +665,91 @@ private fun ChartPage(repo: Repo) {
         val nowOffset = runCatching { java.time.ZonedDateTime.now(java.time.ZoneId.of(openZone)).offset.id.replace("Z", "+00:00") }.getOrDefault("")
         Note("Summer and winter time follow the zone (now UTC$nowOffset). Venues and MFP use 00:00 UTC for their daily candles; any other time is priced from hourly candles.")
     }
+    // Fine-tuning, as in the Windows Indicators menu. Bumped by the reset so every control rereads its pref.
+    var tuneRev by remember { mutableStateOf(0) }
+    androidx.compose.runtime.key(tuneRev) {
     Section("Liquidation levels", DATA, Icons.Filled.Bolt) {
         Note("Ranges and volume-spike moves → fixed liq levels per leverage. Tap a label ⓘ on the chart for details.")
         var tiers by remember { mutableStateOf(p.liqTiers) }
-        androidx.compose.foundation.layout.Row(Modifier.padding(top = 6.dp), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(4.dp)) {
-            for (lev in listOf(5, 10, 20, 25, 50, 75, 100)) Seg("${lev}x", lev in tiers, liqTierColor(lev)) {
-                val next = if (lev in tiers) tiers - lev else tiers + lev
-                if (next.isNotEmpty()) { tiers = next.sorted(); p.liqTiers = tiers }
+        fun setTiers(next: List<Int>) { if (next.isNotEmpty()) { tiers = next.distinct().sorted(); p.liqTiers = tiers } }
+        Row(Modifier.padding(top = 6.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            for (lev in (listOf(5, 10, 20, 25, 50, 75, 100) + tiers).distinct().sorted()) Seg("${lev}x", lev in tiers, liqTierColor(lev)) {
+                setTiers(if (lev in tiers) tiers - lev else tiers + lev)
+            }
+        }
+        // Any other leverage, as on Windows.
+        var custom by remember { mutableStateOf("") }
+        Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            AppInput("", custom, { custom = it.filter(Char::isDigit).take(3) }, Modifier.width(90.dp), numeric = true, placeholder = "e.g. 40")
+            Seg("Add tier", false, DATA) {
+                custom.toIntOrNull()?.takeIf { it in 2..500 && it !in tiers }?.let { setTiers(tiers + it); custom = "" }
             }
         }
         var ev by remember { mutableStateOf(p.liqEvents) }
-        Toggle("From flushes and pumps", "Volume spikes (3\u00D7 normal on a bar 2\u00D7 the ATR) are sources too, marked on their candle", ev, DATA) { ev = it; p.liqEvents = it }
+        Toggle("From flushes and pumps", "Volume spikes (3× normal on a bar 2× the ATR) are sources too, marked on their candle", ev, DATA) { ev = it; p.liqEvents = it }
         var hist by remember { mutableStateOf(p.liqHistory) }
-        androidx.compose.foundation.layout.Row(Modifier.padding(top = 6.dp), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(4.dp),
-            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("History", color = C.muted, fontSize = 12.sp, modifier = Modifier.padding(end = 6.dp))
             for (k in listOf(1, 2, 3, 5)) Seg(if (k == 1) "latest" else "$k", hist == k, DATA) { hist = k; p.liqHistory = k }
         }
+        var mmr by remember { mutableStateOf(p.liqMmr) }
+        Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Maint. margin", color = C.muted, fontSize = 12.sp, modifier = Modifier.padding(end = 6.dp))
+            for (m in listOf(0.004f, 0.005f, 0.01f)) Seg(String.format(Locale.US, "%.1f%%", m * 100), kotlin.math.abs(mmr - m) < 1e-6f, DATA) { mmr = m; p.liqMmr = m }
+        }
+        Note("A position is liquidated with this much margin left: 0.5% puts 100x levels 0.5% from the average, 50x 1.5%.")
         var heat by remember { mutableStateOf(p.liqHeat) }
         Toggle("Liquidity pools heat", "Untouched liquidations from every candle, along the right edge", heat, DATA) { heat = it; p.liqHeat = it }
         var bands by remember { mutableStateOf(p.liqBands) }
         Toggle("Leverage bands", "Long and short liquidation lines around the average price", bands, DATA) { bands = it; p.liqBands = it }
         if (bands) {
             var base by remember { mutableStateOf(p.liqBase) }
-            androidx.compose.foundation.layout.Row(Modifier.padding(top = 4.dp), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(4.dp)) {
+            Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 for (b in com.alex.mfppro.data.Liquidity.Base.entries) Seg(b.label, base == b.name, DATA) { base = b.name; p.liqBase = b.name }
             }
+            if (base != com.alex.mfppro.data.Liquidity.Base.SESSION_VWAP.name) {
+                var len by remember { mutableStateOf(p.liqLength) }
+                Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Length", color = C.muted, fontSize = 12.sp, modifier = Modifier.padding(end = 6.dp))
+                    for (n in listOf(10, 20, 50, 100)) Seg("$n", len == n, DATA) { len = n; p.liqLength = n }
+                }
+            }
         }
+    }
+    Section("Volume profile", DATA, Icons.Filled.Bolt) {
+        var range by remember { mutableStateOf(p.vpRange) }
+        Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            for ((k, t) in listOf("auto" to "Auto", "visible" to "Visible bars", "session" to "Today")) Seg(t, range == k, DATA) { range = k; p.vpRange = k }
+        }
+        Note("Auto: today on 1h and under, the bars on screen above that. Today starts at the daily open set above.")
+        var naked by remember { mutableStateOf(p.nakedPocs) }
+        Toggle("Naked POCs", "Earlier days' POCs price hasn't traded through yet, with the POC lines (1h and under)", naked, DATA) { naked = it; p.nakedPocs = it }
+    }
+    Section("Opens and previous day", DATA, Icons.Filled.Bolt) {
+        Note("Which lines the D/W/M toggle draws.")
+        var d by remember { mutableStateOf(p.opensDay) }
+        var w by remember { mutableStateOf(p.opensWeek) }
+        var m by remember { mutableStateOf(p.opensMonth) }
+        var ny by remember { mutableStateOf(p.opensNyMid) }
+        var pd by remember { mutableStateOf(p.prevDay) }
+        Row(Modifier.padding(top = 6.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Seg("Daily", d, DATA) { d = !d; p.opensDay = d }
+            Seg("Weekly", w, DATA) { w = !w; p.opensWeek = w }
+            Seg("Monthly", m, DATA) { m = !m; p.opensMonth = m }
+            Seg("NY mid", ny, DATA) { ny = !ny; p.opensNyMid = ny }
+            Seg("PDH/L", pd, DATA) { pd = !pd; p.prevDay = pd }
+        }
+        Note("NY mid: the New York midnight open, on 1h and under. PDH/L: yesterday's high and low (UTC day).")
+        var fade by remember { mutableStateOf(p.fadePct) }
+        Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Faint past", color = C.muted, fontSize = 12.sp, modifier = Modifier.padding(end = 6.dp))
+            for (f in listOf(1f, 3f, 5f, 100f)) Seg(if (f >= 100f) "never" else "${f.toInt()}%", fade == f, DATA) { fade = f; p.fadePct = f }
+        }
+        Note("Lines further than this from the price are drawn faint.")
+        Act("Reset indicator tuning", color = C.muted, modifier = Modifier.padding(top = 10.dp).fillMaxWidth()) {
+            p.resetIndicatorTuning(); tuneRev++
+        }
+    }
     }
     Section("Indicator bar", DATA, Icons.Filled.Bolt) {
         var bar by remember { mutableStateOf(p.indBarOpen) }
