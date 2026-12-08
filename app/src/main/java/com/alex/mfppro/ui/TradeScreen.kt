@@ -910,6 +910,8 @@ private fun FavStrip(repo: Repo, current: String, onPick: (String) -> Unit) {
     val favs = Favs.of(repo).mapNotNull { repo.market(it) }
     if (favs.isEmpty()) return
     val stats by repo.market.stats.collectThrottled(1000)
+    val extras by repo.extras.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) { repo.loadOverviewExtras() }
     DisposableEffect(favs.map { it.marketId }) {
         val subs = favs.map { Sub("marketStats", it.provider, it.coin) }
         subs.forEach { repo.market.acquire(it) }
@@ -922,7 +924,10 @@ private fun FavStrip(repo: Repo, current: String, onPick: (String) -> Unit) {
         Icon(Icons.Filled.Star, "Favourites", tint = Color(0xFFF0B90B), modifier = Modifier.size(14.dp))
         for (m in favs) {
             val on = m.marketId == current
-            val chg = stats[m.feedKey]?.change24hPct
+            // Since today's daily open, as the header and Markets show it; the rolling 24h until the open loads.
+            val px = stats[m.feedKey]?.markPx
+            val open = extras[m.marketId]?.dayOpen?.takeIf { it > 0 }
+            val chg = if (px != null && open != null) (px / open - 1) * 100 else stats[m.feedKey]?.change24hPct
             Row(
                 Modifier.clip(RoundedCornerShape(6.dp)).background(if (on) C.accent.copy(alpha = 0.16f) else C.panel)
                     .clickable(enabled = !on) { onPick(m.marketId) }.padding(horizontal = 8.dp, vertical = 3.dp),

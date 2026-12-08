@@ -121,23 +121,23 @@ object Widgets {
     fun refresh(ctx: Context, pending: BroadcastReceiver.PendingResult?) {
         val app = ctx.applicationContext as MfpApp
         val repo = app.repo
-        repo.scope.launch {
-            try {
-                // A process started just for this broadcast has no data yet: give the streams a moment.
-                withTimeoutOrNull(8_000) {
-                    while (!liveSnap(repo).let { s -> s.ready && s.positions.all { it.mark != null } }) delay(250)
-                }
-                runCatching { pass(app, repo, force = true) }
-                // The Favourites widget's stats were only just subscribed: draw again once they arrive.
-                if (statSubs.isNotEmpty() && statSubs.any { repo.market.stats.value[feedKey(it.provider, it.coin)]?.markPx == null }) {
-                    withTimeoutOrNull(6_000) {
-                        while (statSubs.any { repo.market.stats.value[feedKey(it.provider, it.coin)]?.markPx == null }) delay(250)
-                    }
-                    runCatching { pass(app, repo, force = true) }
-                }
-            } finally {
-                pending?.finish()
+        val work = repo.scope.launch {
+            // A process started just for this broadcast has no data yet: give the streams a moment.
+            withTimeoutOrNull(6_000) {
+                while (!liveSnap(repo).let { s -> s.ready && s.positions.all { it.mark != null } }) delay(250)
             }
+            runCatching { pass(app, repo, force = true) }
+            // The Favourites widget's stats were only just subscribed: draw again once they arrive.
+            fun missing() = statSubs.any { repo.market.stats.value[feedKey(it.provider, it.coin)]?.markPx == null }
+            if (missing()) {
+                withTimeoutOrNull(8_000) { while (missing()) delay(250) }
+                runCatching { pass(app, repo, force = true) }
+            }
+        }
+        // Android flags the whole app as not responding if a widget broadcast is held ~10 s: let it go
+        // after 7 s at most and finish drawing in the background.
+        if (pending != null) repo.scope.launch {
+            try { withTimeoutOrNull(7_000) { work.join() } } finally { pending.finish() }
         }
     }
 
@@ -255,10 +255,18 @@ object Widgets {
         val now = System.currentTimeMillis()
         if ("$key/$tf" != candlesKey) { candles = emptyList(); candlesKey = "$key/$tf"; candlesAt = 0 }
         // Bars once a minute through the shared history limiter; the live price moves the last one in between.
+        // Fetched outside the drawing lock: a slow history request must not hold up the other widgets.
         if (now - candlesAt > 60_000 && repo.market.live.value) {
             candlesAt = now
-            val c = runCatching { repo.market.candleHistory(provider, coin, tf, CHART_BARS + WARMUP) }.getOrNull().orEmpty()
-            if (c.isNotEmpty()) candles = c else candlesAt = now - 45_000
+            val want = "$key/$tf"
+            repo.scope.launch {
+                val c = runCatching { repo.market.candleHistory(provider, coin, tf, CHART_BARS + WARMUP) }.getOrNull().orEmpty()
+                lock.withLock {
+                    if (candlesKey != want) return@withLock
+                    if (c.isNotEmpty()) { candles = c; chartSig = ""; chartPushedAt = 0 } else candlesAt = System.currentTimeMillis() - 45_000
+                }
+                if (c.isNotEmpty()) runCatching { pass(ctx, repo, force = false) }
+            }
         }
         val mark = repo.market.marks.value[key]
         val all = candles.withLive(mark)
@@ -450,6 +458,8 @@ object Widgets {
         var lo = bars.minOf { it.l }
         var hi = bars.maxOf { it.h }
         bb?.filterNotNull()?.forEach { lo = min(lo, it.third); hi = max(hi, it.second) }
+        // Overlaid lines count towards the scale, as TradingView autoscales to them.
+        for (s in listOfNotNull(e20, e50, vw)) s.filterNotNull().forEach { lo = min(lo, it); hi = max(hi, it) }
         if (levels) {
             val span = hi - lo
             for (lv in listOfNotNull(lp!!.p.entryPrice, tp, sl)) if (lv > lo - span && lv < hi + span) { lo = min(lo, lv); hi = max(hi, lv) }
@@ -504,6 +514,9 @@ object Widgets {
             }
         }
 
+        // Everything price-scaled stays inside the plot: nothing runs into the volume, axis or time labels.
+        c.save()
+        c.clipRect(0f, top, plotW, priceBot)
         // Bollinger Bands: a faint fill between the bands, the bands, and the basis.
         if (bb != null) {
             val band = (col.muted and 0x00FFFFFF)
@@ -530,6 +543,7 @@ object Widgets {
         vw?.let { line(c, paint, it, ::x, ::y, VWAP, d * 1.3f) }
         e50?.let { line(c, paint, it, ::x, ::y, EMA50, d * 1.3f) }
         e20?.let { line(c, paint, it, ::x, ::y, EMA20, d * 1.3f) }
+        c.restore()
 
         // Position levels: dashed, labelled at the left edge so they never sit under the price tag.
         fun level(v: Double?, color: Int, label: String) {
