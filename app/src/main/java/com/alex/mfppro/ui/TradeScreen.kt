@@ -616,14 +616,18 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
         // On the Chart view the chart always stretches down to the section tabs.
         // The chart glides between its sizes (Chart, Trade, a section open) instead of jumping. While it
         // fills the screen its height is noted, so the glide back knows where to end before it lets go.
+        // Noted apart for focus (no nav bar, taller) and the normal Chart view: one shared figure sent the
+        // glide back from Trade to the focus height, past the room there is, so the tabs dropped off the
+        // bottom and the chart snapped back when it let go.
         val wantFill = mini || (!compact && !scrolls)
-        var fillDp by remember { mutableStateOf<androidx.compose.ui.unit.Dp?>(null) }
+        val fillDps = remember { androidx.compose.runtime.mutableStateMapOf<Boolean, androidx.compose.ui.unit.Dp>() }
+        val fillDp = fillDps[focus]
         val goal = if (wantFill) fillDp ?: chartH else chartH
         // The chart is the one thing that moves on a Chart/Trade flip, so it gets a calm ease-out.
         val animH by androidx.compose.animation.core.animateDpAsState(goal,
             androidx.compose.animation.core.tween(FOCUS_MS, easing = androidx.compose.animation.core.FastOutSlowInEasing), label = "chartH")
         val fillNow = wantFill && (fillDp == null || animH == goal)
-        val sized = if (fillNow) Modifier.fillMaxWidth().weight(1f).onSizeChanged { fillDp = with(density) { it.height.toDp() } }
+        val sized = if (fillNow) Modifier.fillMaxWidth().weight(1f).onSizeChanged { fillDps[focus] = with(density) { it.height.toDp() } }
             else Modifier.fillMaxWidth().height(animH)
         // The sheet's lists, worked out here so the tabs under the chart can show their counts.
         val allPositions = scoped.flatMap { it.positions.values }.byFocus(market.marketId, marks)
