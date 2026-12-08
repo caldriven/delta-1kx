@@ -40,10 +40,11 @@ private const val FLUSH_MS = 100L
 private const val MAX_TRADES = 80
 private const val MAX_CANDLES = 1500
 private const val MAX_OI = 5000
-// candles.history: MFP allows 30 a minute per key, shared by every device on it. Per device: all
-// requests / the share bulk loads may use, so two devices on one key stay under 30 together.
-private const val HISTORY_PER_MIN = 14
-private const val HISTORY_BULK_PER_MIN = 10
+// candles.history: MFP allows 30 a minute per key. Each device has its own key (a key is never shared
+// between devices), so the whole allowance is this device's: all requests / the share bulk loads may
+// use, the rest kept back for the charts on screen. Were a key shared after all, MFP's retryAfterMs holds it.
+private const val HISTORY_PER_MIN = 27
+private const val HISTORY_BULK_PER_MIN = 21
 /** An empty or failed one-off answer is not asked again for this long. */
 private const val HISTORY_MISS_MS = 15 * 60_000L
 /** A provider that failed a history request (HistoryFetchFailed, not transport) is left alone this long. */
@@ -303,7 +304,7 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
     private val bulkSlots = Semaphore(3)
 
     // candles.history is also limited to 30 requests a minute per API key (burst 30), counted across
-    // every socket on the key. Stay a little under it (another device may share the key) and keep
+    // every socket on the key. Stay a little under it (each device has its own key) and keep
     // part of the minute back for the charts on screen, which bulk loads may not use.
     private val historySent = ArrayDeque<Long>()
     /** The server named a wait (retryAfterMs): nothing goes out before this. */

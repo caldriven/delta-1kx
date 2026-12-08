@@ -6,15 +6,23 @@ package com.alex.mfppro.data
  * Windows DPAPI) and stderr.
  */
 
-/** Logger with the android.util.Log call shape, so shared code reads the same on every platform. */
+/**
+ * Logger with the android.util.Log call shape, so shared code reads the same on every platform.
+ * Every line goes to [sink] and, once the platform has started it, to [FileLog].
+ */
 object Log {
     /** Where lines go: level ('D', 'I', 'W', 'E'), tag, message. */
     @Volatile var sink: (level: Char, tag: String, msg: String) -> Unit = { l, t, m -> System.err.println("$l/$t: $m") }
 
-    fun d(tag: String, msg: String) = sink('D', tag, msg)
-    fun i(tag: String, msg: String) = sink('I', tag, msg)
-    fun w(tag: String, msg: String) = sink('W', tag, msg)
-    fun e(tag: String, msg: String) = sink('E', tag, msg)
+    fun d(tag: String, msg: String) = out('D', tag, msg)
+    fun i(tag: String, msg: String) = out('I', tag, msg)
+    fun w(tag: String, msg: String) = out('W', tag, msg)
+    fun e(tag: String, msg: String) = out('E', tag, msg)
+
+    private fun out(level: Char, tag: String, msg: String) {
+        FileLog.add(level, tag, msg)
+        sink(level, tag, msg)
+    }
 }
 
 /** A key-value store with the SharedPreferences API subset [Prefs] uses. */

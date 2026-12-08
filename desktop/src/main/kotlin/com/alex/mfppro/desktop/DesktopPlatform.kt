@@ -1,5 +1,6 @@
 package com.alex.mfppro.desktop
 
+import com.alex.mfppro.data.FileLog
 import com.alex.mfppro.data.KvStore
 import com.alex.mfppro.data.Log
 import com.alex.mfppro.data.Prefs
@@ -17,7 +18,6 @@ import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import java.io.File
-import java.io.PrintWriter
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.time.LocalTime
@@ -38,16 +38,18 @@ fun dataDir(): File {
     return base.resolve("Delta1kx")
 }
 
-/** Builds the shared [Repo] on desktop: a log file, JSON settings, the key file encrypted with DPAPI. */
+/** Builds the shared [Repo] on desktop: day log files, JSON settings, the key file encrypted with DPAPI. */
 fun desktopRepo(dir: File): Repo {
     dir.mkdirs()
-    val log = runCatching { PrintWriter(dir.resolve("delta1kx.log").bufferedWriter(), true) }.getOrNull()
     val time = DateTimeFormatter.ofPattern("HH:mm:ss.SSS")
-    Log.sink = { level, tag, msg ->
-        val line = "${LocalTime.now().format(time)} $level/$tag: $msg"
-        System.err.println(line)
-        log?.println(line)
-    }
+    Log.sink = { level, tag, msg -> System.err.println("${LocalTime.now().format(time)} $level/$tag: $msg") }
+    // Lines also go to logs\delta1kx-<day>.log, kept a week; the single delta1kx.log they replace goes.
+    dir.resolve("delta1kx.log").delete()
+    val version = System.getProperty("jpackage.app-version") ?: "dev"
+    val platform = "Desktop, ${System.getProperty("os.name")} ${System.getProperty("os.version")}, Java ${System.getProperty("java.version")}"
+    FileLog.start(dir.resolve("logs"), version, platform)
+    FileLog.catchCrashes()
+    Log.i("App", "start $version on $platform")
     return Repo(
         Prefs(
             secure = JsonFileStore(dir.resolve("secure.dat"), protect = true),

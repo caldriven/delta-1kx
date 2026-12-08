@@ -1,5 +1,11 @@
 package com.alex.mfppro.data
 
+/** A named, ordered list of markets (ids), shown as a tab in Markets. */
+@kotlinx.serialization.Serializable
+data class WatchList(val id: String, val name: String, val ids: List<String>) {
+    companion object { const val FAV = "fav" }
+}
+
 /** App settings. [secure] holds the API key and terms acceptance (encrypted on every platform); [plain] holds the rest. */
 class Prefs(private val secure: KvStore, private val plain: KvStore) {
 
@@ -142,6 +148,38 @@ class Prefs(private val secure: KvStore, private val plain: KvStore) {
         get() = plain.getString("position_notif_fields", null)?.split(',')?.filter { it.isNotBlank() }?.toSet()
             ?: setOf("price", "breach", "entry", "value", "exits")
         set(v) = plain.edit().putString("position_notif_fields", v.joinToString(",")).apply()
+
+    /**
+     * Watchlists in tab order: Favourites (id [WatchList.FAV], always there, the star's list) and the
+     * user's own. Lists, not settings: a reset keeps them.
+     */
+    var watchlists: List<WatchList>
+        get() {
+            val saved = plain.getString("watchlists", null)?.let {
+                runCatching { notifyJson.decodeFromString(kotlinx.serialization.builtins.ListSerializer(WatchList.serializer()), it) }.getOrNull()
+            }.orEmpty()
+            return if (saved.any { it.id == WatchList.FAV }) saved else listOf(WatchList(WatchList.FAV, "Favourites", emptyList())) + saved
+        }
+        set(v) = plain.edit().putString("watchlists", notifyJson.encodeToString(kotlinx.serialization.builtins.ListSerializer(WatchList.serializer()), v)).apply()
+
+    /** The watchlist the Markets home-screen widget shows. */
+    var widgetListId: String
+        get() = plain.getString("widget_list", WatchList.FAV)!!
+        set(v) = plain.edit().putString("widget_list", v).apply()
+
+    /** The account the home-screen widgets show; null = every active account. */
+    var widgetAccountId: String?
+        get() = plain.getString("widget_account", null)
+        set(v) = plain.edit().putString("widget_account", v).apply()
+    /** Chart widget candle size: 5m, 15m or 1h. */
+    var widgetTf: String
+        get() = plain.getString("widget_tf", "5m")!!
+        set(v) = plain.edit().putString("widget_tf", v).apply()
+    /** What the chart widget draws over the candles: any of ema20, ema50, vwap, bb, volume, levels (entry/TP/SL). */
+    var widgetIndicators: Set<String>
+        get() = plain.getString("widget_ind", null)?.split(',')?.filter { it.isNotBlank() }?.toSet()
+            ?: setOf("ema20", "volume", "levels")
+        set(v) = plain.edit().putString("widget_ind", v.joinToString(",")).apply()
 
     var colorBlind: Boolean
         get() = plain.getBoolean("color_blind", false)
@@ -446,7 +484,7 @@ class Prefs(private val secure: KvStore, private val plain: KvStore) {
     /** Back to default settings. The API key lives in the encrypted store and is kept. */
     fun resetUi() {
         // Keep what you trade on: account, selection, market and per-market leverage.
-        val keep = setOf("trade_account", "selected_accounts", "last_market")
+        val keep = setOf("trade_account", "selected_accounts", "last_market", "watchlists")
         val e = plain.edit()
         // Nicknames are names, not settings: they stay.
         plain.all.keys.filter { it !in keep && !it.startsWith("lev_") && !it.startsWith("nick_") }.forEach { e.remove(it) }

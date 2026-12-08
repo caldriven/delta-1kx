@@ -10,6 +10,7 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import com.alex.mfppro.data.FileLog
 import com.alex.mfppro.data.KvStore
 import com.alex.mfppro.data.Log
 import com.alex.mfppro.data.Nicknames
@@ -26,6 +27,12 @@ fun androidRepo(ctx: Context): Repo {
             else -> android.util.Log.d(tag, msg)
         }
     }
+    // Lines also go to files/logs, a file a day (Settings > Logs exports them); crashes too.
+    val version = com.alex.mfppro.BuildConfig.VERSION_NAME + if (com.alex.mfppro.BuildConfig.DEBUG) " debug" else ""
+    val platform = "Android ${android.os.Build.VERSION.RELEASE} (SDK ${android.os.Build.VERSION.SDK_INT}), ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}"
+    FileLog.start(logDir(ctx), version, platform)
+    FileLog.catchCrashes()
+    Log.i("App", "start $version on $platform")
     Nicknames.factory = { mutableStateMapOf() }
 
     val secure = EncryptedSharedPreferences.create(
@@ -51,6 +58,9 @@ fun androidRepo(ctx: Context): Repo {
     })
     return repo
 }
+
+/** Where [FileLog] keeps its day files: app-private, no permission needed. */
+fun logDir(ctx: Context) = java.io.File(ctx.filesDir, "logs")
 
 /** [KvStore] over SharedPreferences. */
 class SharedPrefsStore(private val p: SharedPreferences) : KvStore {

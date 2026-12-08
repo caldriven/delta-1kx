@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.AccountBox
 import androidx.compose.material.icons.filled.AlternateEmail
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Gavel
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Public
@@ -36,6 +37,7 @@ import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -76,7 +78,7 @@ private val ABOUT = Color(0xFF94A3B8)
  * Settings: a short list of categories, each opening its own page. Notification
  * rules live under Notifications, per account, with PnL steps a page of their own.
  * Pages: home, api, accounts, acct:<id>, about, license, oss, oss:<i>, trading, risk, notify, rules:<id|default>,
- * pnl:<id|default>, chart, display.
+ * pnl:<id|default>, chart, display, logs.
  */
 @Composable
 fun SettingsScreen(repo: Repo, onBack: () -> Unit = {}) {
@@ -125,6 +127,8 @@ fun SettingsScreen(repo: Repo, onBack: () -> Unit = {}) {
             }
             page == "chart" -> Page("Chart", ::up) { ChartPage(repo) }
             page == "display" -> Page("Display", ::up) { DisplayPage(repo) }
+            page == "favs" -> Page("Watchlists", ::up) { FavsPage(repo) }
+            page == "logs" -> Page("Logs", ::up) { LogsPage(repo) }
         }
         if (page == "home") Section("Reset", RULES, Icons.Filled.Refresh) {
             Note("Puts every setting back to default. Your API key stays.")
@@ -161,7 +165,56 @@ private fun Home(repo: Repo, onBack: () -> Unit, open: (String) -> Unit) {
         NavRow("Risk guard", if (p.lockEnabled) "Night lock ${p.lockStart}:00–${p.lockEnd}:00 Oslo" else "Night lock off", RULES, Icons.Filled.Bedtime) { open("risk") }
         NavRow("Notifications", notifySummary(repo, androidx.compose.ui.platform.LocalContext.current), ALERTS, Icons.Filled.NotificationsActive) { open("notify") }
         NavRow("Chart", "Sessions, killzones, indicator bar", DATA, Icons.Filled.Bolt) { open("chart") }
-        NavRow("Display", "${Palette.theme.label} theme · profit split ${Split.pct}%", DISPLAY, Icons.Filled.Palette, last = true) { open("display") }
+        NavRow("Watchlists", Lists.of(repo).let { l -> "${l.size} list${if (l.size == 1) "" else "s"} · ${Favs.of(repo).size} favourites · order, rename, delete" }, DISPLAY, Icons.Filled.Star) { open("favs") }
+        NavRow("Display", "${Palette.theme.label} theme · profit split ${Split.pct}% · widgets", DISPLAY, Icons.Filled.Palette, last = true) { open("display") }
+    }
+    Column(Modifier.padding(vertical = 3.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(C.panel)) {
+        val size by androidx.compose.runtime.produceState<Long?>(null) {
+            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.alex.mfppro.data.FileLog.size() }
+        }
+        NavRow("Logs", listOfNotNull("Export or clear", size?.let(::logSize)).joinToString(" · "), ABOUT, Icons.Filled.Description, last = true) { open("logs") }
+    }
+}
+
+private fun logSize(b: Long) = if (b < 1_048_576) "${(b + 1023) / 1024} KB" else String.format(Locale.US, "%.1f MB", b / 1_048_576.0)
+
+/** Export (save-to-file picker, no FileProvider needed) and clear the day log files. */
+@Composable
+private fun LogsPage(repo: Repo) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
+    var size by remember { mutableStateOf<Long?>(null) }
+    var clearAsk by remember { mutableStateOf(false) }
+    fun refresh() { scope.launch { size = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.alex.mfppro.data.FileLog.size() } } }
+    androidx.compose.runtime.LaunchedEffect(Unit) { refresh() }
+    val save = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri != null) scope.launch {
+            val r = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { ctx.contentResolver.openOutputStream(uri, "wt")!!.use { com.alex.mfppro.data.FileLog.export(it) } }
+            }
+            r.onFailure { com.alex.mfppro.data.Log.w("Logs", "export failed: ${it.message}") }
+            repo.postMessage(if (r.isSuccess) "Logs saved" else "Export failed: ${r.exceptionOrNull()?.message}")
+        }
+    }
+    Section("Logs", ABOUT, Icons.Filled.Description) {
+        Text("Kept ${com.alex.mfppro.data.FileLog.KEEP_DAYS} days" + (size?.let { " · " + logSize(it) } ?: ""), color = C.text, fontSize = 14.sp)
+        Note("What the app did and what MFP answered, one file a day, at most 5 MB a day. API keys are blanked out before anything is written.")
+        Act("Export logs", color = ABOUT, modifier = Modifier.padding(top = 8.dp).fillMaxWidth()) {
+            save.launch("delta1kx-logs-" + java.text.SimpleDateFormat("yyyy-MM-dd-HHmm", Locale.US).format(java.util.Date()) + ".txt")
+        }
+        Note("Saves the kept days as one text file, to send with a bug report.")
+        Act("Clear logs", color = C.down, modifier = Modifier.padding(top = 8.dp).fillMaxWidth()) { clearAsk = true }
+    }
+    if (clearAsk) ConfirmDialog("Clear logs", "Delete every log file", C.down, note = "Today's too. Export first if you want to send them.",
+        confirm = "Clear", onDismiss = { clearAsk = false }) {
+        clearAsk = false
+        scope.launch {
+            val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.alex.mfppro.data.FileLog.clear() }
+            com.alex.mfppro.data.Log.i("Logs", "logs cleared")
+            repo.postMessage(if (ok) "Logs cleared" else "Couldn't clear the logs")
+            refresh()
+        }
     }
 }
 
@@ -381,18 +434,18 @@ private fun NotifyPage(repo: Repo, ask: () -> Unit, open: (String) -> Unit) {
                     }
                 }
                 Note(when (basis) {
-                    "account" -> "% move of all open positions together (net long/short), and the $ left: \"LL −1.80% acct (\$450)\"."
-                    "usd" -> "Only the dollars left to the nearest floor: \"LL \$450 left\"."
-                    else -> "% move of this position's asset alone, and the $ left: \"LL −2.31% (\$450)\"."
+                    "account" -> "The $ left, and the % move of all open positions together (net long/short): \"\$450 to LL (−1.80% acct)\"."
+                    "usd" -> "Only the dollars left to the nearest floor: \"\$450 to LL\"."
+                    else -> "The $ left, and the % move of this position's asset alone: \"\$450 to LL (−2.31%)\"."
                 } + " LL = DLL and MLL at one level; otherwise it names the one hit first.")
                 var fields by remember { mutableStateOf(p.positionNotifFields) }
                 Text("Show", color = C.muted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
                 Row(Modifier.padding(top = 4.dp).horizontalScroll(androidx.compose.foundation.rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    for ((k, label) in listOf("price" to "Price", "breach" to "Breach", "entry" to "Entry", "value" to "Value", "exits" to "TP/SL")) {
+                    for ((k, label) in listOf("price" to "Price", "breach" to "Breach", "entry" to "Entry", "value" to "Size", "exits" to "TP/SL")) {
                         Seg(label, k in fields, ALERTS) { fields = if (k in fields) fields - k else fields + k; p.positionNotifFields = fields }
                     }
                 }
-                Note("PnL and ▲/▼ side are always in the title. Changes show in the shade within a few seconds.")
+                Note("Side and PnL are always in the title; price and breach sit under it, the rest shows when expanded. Changes show in the shade within a few seconds.")
             }
         }
         if (allowed) {
@@ -692,6 +745,50 @@ private fun DisplayPage(repo: Repo) {
             hideComp = it; repo.prefs.hideComp = it; Comp.hide = it
         }
         ChipPick("Profit split (your share of positive PnL)", listOf(100, 90, 80), Split.pct, PNL, { "$it%" }) { Split.pct = it; repo.prefs.profitSplit = it }
+    }
+    Section("Home-screen widgets", DISPLAY, Icons.Filled.Palette) {
+        val ctx = androidx.compose.ui.platform.LocalContext.current
+        val p = repo.prefs
+        fun redraw() = com.alex.mfppro.widget.Widgets.refresh(ctx, null)
+        val accounts by repo.account.accounts.collectAsStateWithLifecycle()
+        var acct by remember { mutableStateOf(p.widgetAccountId) }
+        Text("Account", color = C.muted, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+        Row(Modifier.padding(top = 4.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Seg("All accounts", acct == null || accounts[acct]?.account?.status != "active", DISPLAY) { acct = null; p.widgetAccountId = null; redraw() }
+            for (s in activeAccounts(accounts, includeComp = true)) {
+                Seg(accountName(s), acct == s.account.id, DISPLAY) { acct = s.account.id; p.widgetAccountId = s.account.id; redraw() }
+            }
+        }
+        var wl by remember { mutableStateOf(p.widgetListId) }
+        Text("Markets widget shows", color = C.muted, fontSize = 12.sp, modifier = Modifier.padding(top = 10.dp))
+        Row(Modifier.padding(top = 4.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            val ls = Lists.of(repo)
+            for (l in ls) Seg(Lists.label(l), wl == l.id || (ls.none { it.id == wl } && l.id == com.alex.mfppro.data.WatchList.FAV), DISPLAY) {
+                wl = l.id; p.widgetListId = l.id; redraw()
+            }
+        }
+        var tf by remember { mutableStateOf(p.widgetTf) }
+        Text("Chart candles", color = C.muted, fontSize = 12.sp, modifier = Modifier.padding(top = 10.dp))
+        Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (k in listOf("5m", "15m", "1h")) Seg(k, tf == k, DISPLAY) { tf = k; p.widgetTf = k; redraw() }
+        }
+        var ind by remember { mutableStateOf(p.widgetIndicators) }
+        Text("Chart shows", color = C.muted, fontSize = 12.sp, modifier = Modifier.padding(top = 10.dp))
+        Row(Modifier.padding(top = 4.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for ((k, label) in listOf("levels" to "Entry/TP/SL", "volume" to "Volume", "ema20" to "EMA 20", "ema50" to "EMA 50", "vwap" to "VWAP", "bb" to "Bollinger")) {
+                Seg(label, k in ind, DISPLAY) { ind = if (k in ind) ind - k else ind + k; p.widgetIndicators = ind; redraw() }
+            }
+        }
+        Note("The positions widget lists that account's positions with its room left; the chart widget follows its largest position. Changes reach the home screen within a few seconds.")
+    }
+}
+
+/** Watchlists: the lists in tab order and the markets in each, to reorder, rename, delete or create. */
+@Composable
+private fun FavsPage(repo: Repo) {
+    Section("Your watchlists", DISPLAY, Icons.Filled.Star) {
+        Note("Each list is a tab in Markets, in this order. ☆ adds to Favourites; long-press any market to add it to another list.")
+        WatchlistsEditor(repo, Modifier.padding(top = 4.dp))
     }
 }
 

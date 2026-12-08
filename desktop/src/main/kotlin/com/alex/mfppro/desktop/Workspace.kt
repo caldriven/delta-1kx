@@ -196,6 +196,7 @@ private fun TopBar(repo: Repo, zoom: Zoom, onKey: () -> Unit, toggles: @Composab
         val upnl = risks.sumOf { it.upnl }
         Stat("uPnL", fmtUsd(upnl.takeIf { shown.isNotEmpty() }, signed = true), pnlColor(upnl))
         Text(now.format(DateTimeFormatter.ofPattern("HH:mm:ss")) + " UTC", style = num.copy(color = D.muted))
+        LogsMenu(repo)
         Btn(if (key == null) "Add API key" else "API key", onClick = onKey)
     }
 }

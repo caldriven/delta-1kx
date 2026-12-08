@@ -313,7 +313,7 @@ class TradeApi(private val http: OkHttpClient) {
         return TradeResult.Rejected(code, text + (rid?.let { " (req ${it.take(8)})" } ?: ""), rule, rid)
     }
 
-    private class Raw(val status: Int, val json: JsonElement?, val retryAfter: Long?, val requestId: String?, val scope: String?)
+    private class Raw(val status: Int, val json: JsonElement?, val retryAfter: Long?, val requestId: String?, val scope: String?, val warning: String?)
 
     private suspend fun call(key: String, method: String, path: String, prio: GetPriority): JsonElement {
         GetBudget.acquire(key, prio)
@@ -324,6 +324,8 @@ class TradeApi(private val http: OkHttpClient) {
             val r = rejection(res)
             throw ApiException(res.status, r.code, r.message, ((res.json as? JsonObject)?.get("error") as? JsonObject)?.get("details"), r.requestId)
         }
+        // Over the user's hour but let through (warning mode): hold back all but risk reads.
+        if (method == "GET" && res.warning != null) GetBudget.warned(key, res.warning)
         return res.json ?: throw IOException("empty response")
     }
 
@@ -337,7 +339,7 @@ class TradeApi(private val http: OkHttpClient) {
             val text = r.body?.string().orEmpty()
             Raw(
                 r.code, runCatching { restJson.parseToJsonElement(text) }.getOrNull(), retryAfterSec(r.header("Retry-After")),
-                r.header("X-Request-Id"), r.header("X-RateLimit-Scope"),
+                r.header("X-Request-Id"), r.header("X-RateLimit-Scope"), r.header("X-RateLimit-Warning"),
             )
         }
     }
