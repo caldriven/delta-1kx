@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
@@ -630,7 +631,8 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
         var ordersAll by remember { mutableStateOf(repo.prefs.ordersAllMarkets) }
         val shownOrders = allOrders.filter { (_, o) -> ordersAll || o.marketId == market.marketId || o.symbol.equals(market.symbol, true) }
             .sortedWith(compareByDescending<Pair<com.alex.mfppro.data.AccountState, com.alex.mfppro.data.Order>> { it.second.marketId == market.marketId }.thenBy { it.second.symbol })
-        Box(sized) {
+        androidx.compose.foundation.layout.BoxWithConstraints(sized) {
+            val boxH = maxHeight
             androidx.compose.runtime.key(market.marketId, interval) { CandleChart(
                 chartCandles.orEmpty().withLive(live), chartLines,
                 Modifier.fillMaxSize().padding(start = 2.dp, top = 2.dp),
@@ -655,12 +657,14 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
                 enter = androidx.compose.animation.slideInVertically(androidx.compose.animation.core.tween(220)) { it } + androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(120)),
                 exit = androidx.compose.animation.slideOutVertically(androidx.compose.animation.core.tween(180)) { it } + androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(180)),
             ) {
-                Column(Modifier.fillMaxWidth().fillMaxHeight(sheetFrac).clip(RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp)).background(C.bg)
+                // Half-height sheets shrink to what they hold (an empty list is one line, not half the chart);
+                // pulled up tall, the sheet takes the full height.
+                Column(Modifier.fillMaxWidth().then(if (sheetTall) Modifier.fillMaxHeight(sheetFrac) else Modifier.heightIn(max = boxH * sheetFrac)).clip(RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp)).background(C.bg)
                     .border(1.dp, C.line, RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp))
                     // Swallows taps so they don't reach the chart underneath.
                     .pointerInput(Unit) { detectTapGestures { } }) {
                     SheetHandle(sheetTall, onTall = { sheetTall = it }, onClose = { tab = -1 })
-                    Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())) {
+                    Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState())) {
                         when (lastTab) {
                             TAB_POS -> Column(Modifier.padding(top = 2.dp)) {
                                 if (allPositions.isEmpty()) Text("No open positions", color = C.muted, fontSize = 13.sp, modifier = Modifier.padding(16.dp, 10.dp))
