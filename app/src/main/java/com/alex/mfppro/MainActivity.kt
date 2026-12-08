@@ -46,6 +46,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import kotlin.math.roundToInt
@@ -140,18 +144,41 @@ class MainActivity : ComponentActivity() {
                     snackbarHost = { SnackbarHost(snack) },
                     bottomBar = {
                         if (!mini) androidx.compose.animation.AnimatedContent(focusOn, label = "focus",
+                            // One curve for the whole drop: the bar slides down out of view while the chart grows
+                            // into the space at the same pace, then the pill fades in. The bar coming back is the
+                            // reverse. No springs, so nothing overshoots or wobbles.
                             transitionSpec = {
-                                (androidx.compose.animation.slideInVertically { it } + androidx.compose.animation.fadeIn())
-                                    .togetherWith(androidx.compose.animation.slideOutVertically { it } + androidx.compose.animation.fadeOut())
+                                val ease = androidx.compose.animation.core.FastOutSlowInEasing
+                                val d = com.alex.mfppro.ui.FOCUS_MS
+                                val barIn = !targetState
+                                val enter = if (barIn) androidx.compose.animation.slideInVertically(androidx.compose.animation.core.tween(d, easing = ease)) { it } +
+                                        androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(d / 2, easing = ease))
+                                    else androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(d / 2, delayMillis = d / 2, easing = ease)) +
+                                        androidx.compose.animation.scaleIn(androidx.compose.animation.core.tween(d / 2, delayMillis = d / 2, easing = ease), initialScale = 0.94f)
+                                val exit = if (barIn) androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(d / 3, easing = ease))
+                                    else androidx.compose.animation.slideOutVertically(androidx.compose.animation.core.tween(d, easing = ease)) { it } +
+                                        androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(d, easing = ease))
+                                (enter togetherWith exit).using(androidx.compose.animation.SizeTransform(clip = false) { _, _ -> androidx.compose.animation.core.tween(d, easing = ease) })
                             }) { hidden ->
                         if (hidden) Box(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 6.dp), contentAlignment = Alignment.Center) {
+                            // The bar tucked away: tap the middle button for the Trade view, slide it up for the bar.
                             Row(
                                 Modifier.clip(androidx.compose.foundation.shape.RoundedCornerShape(50)).background(com.alex.mfppro.ui.C.panel2)
-                                    .clickable { focus = false }.padding(horizontal = 18.dp, vertical = 8.dp),
+                                    .pointerInput(Unit) {
+                                        var dy = 0f
+                                        detectVerticalDragGestures(onDragStart = { dy = 0f },
+                                            onDragEnd = { if (dy < -24.dp.toPx()) focus = false }) { ch, d -> ch.consume(); dy += d }
+                                    }
+                                    .clickable {
+                                        haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                        compact = true
+                                    }.padding(horizontal = 18.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                androidx.compose.material3.Icon(Icons.Filled.CandlestickChart, "Show bar", tint = com.alex.mfppro.ui.C.accent, modifier = Modifier.size(18.dp))
-                                androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Filled.KeyboardArrowUp, null, tint = com.alex.mfppro.ui.C.muted, modifier = Modifier.size(16.dp))
+                                androidx.compose.material3.Icon(Icons.Filled.Tune, "Trade", tint = com.alex.mfppro.ui.C.accent, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                androidx.compose.material3.Text("Trade", color = com.alex.mfppro.ui.C.text, fontSize = 12.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
+                                androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Filled.KeyboardArrowUp, "Slide up for the bar", tint = com.alex.mfppro.ui.C.muted, modifier = Modifier.size(16.dp))
                             }
                         } else BottomBar(
                             listOf(
@@ -188,7 +215,9 @@ class MainActivity : ComponentActivity() {
                                 analysis = !analysis; repo.prefs.marketsAnalysis = analysis
                             } else if (it == 1 && tab == 1) {
                                 haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
-                                compact = !compact
+                                // On the big chart the middle button drops the bar for the full screen; the pill
+                                // it leaves brings up Trade. On Trade it goes back to the big chart.
+                                if (compact) compact = false else focus = true
                             } else go(it)
                         }
                         }
