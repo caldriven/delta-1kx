@@ -34,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Event
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Radar
@@ -221,6 +222,7 @@ fun OverviewScreen(repo: Repo, analysis: Boolean = false, onOpenMarket: (String)
             when (view) {
                 "CHARTS" -> MultiChart(repo, onOpenMarket)
                 "SPECIAL" -> SpecialTrades(repo)
+                "CAL" -> CalendarTab(repo, onOpenMarket)
                 "SCAN" -> AnalysisScreen(repo, onOpenMarket, scanOnly = true)
                 else -> AnalysisScreen(repo, onOpenMarket)
             }
@@ -416,6 +418,8 @@ private val ANALYSIS_TABS = listOf(
         "Coins leading BTC, coiled ones about to move, and which to avoid. Then movers and crowded funding or OI."),
     AnalysisTab("SPECIAL", "Pairs", androidx.compose.material.icons.Icons.AutoMirrored.Filled.CompareArrows, Color(0xFFA78BFA),
         "Pair trades: long one, short the other when their spread is stretched."),
+    AnalysisTab("CAL", "Calendar", androidx.compose.material.icons.Icons.Filled.Event, Color(0xFFF472B6),
+        "Economic releases and earnings, and which ones put the funded-account news restriction on."),
 )
 
 /** Full-width tabs, icon over label, each in its own colour when selected. */
@@ -433,7 +437,8 @@ private fun AnalysisTabBar(selected: String, onSelect: (String) -> Unit) {
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 androidx.compose.material3.Icon(t.icon, null, tint = if (on) t.color else C.muted, modifier = Modifier.size(18.dp))
-                Text(t.label, color = if (on) t.color else C.muted, fontSize = 11.sp, fontWeight = if (on) FontWeight.Bold else FontWeight.Medium, maxLines = 1)
+                // Five tabs: 10sp keeps "Correlation" on one line on a narrow phone.
+                Text(t.label, color = if (on) t.color else C.muted, fontSize = 10.sp, fontWeight = if (on) FontWeight.Bold else FontWeight.Medium, maxLines = 1)
             }
         }
     }

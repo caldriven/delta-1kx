@@ -1201,4 +1201,41 @@ class Repo(val prefs: Prefs) {
     }
     /** The last overview-extras load stopped early (hidden or paused): not counted as done. */
     @Volatile private var extrasStopped = false
+
+    // ---- economic calendar --------------------------------------------
+
+    private val _calendar = MutableStateFlow(CalendarState())
+    val calendar = _calendar.asStateFlow()
+    private var calendarJob: Job? = null
+    private var calendarEarnings = emptySet<String>()
+
+    /**
+     * Loads the calendar, at most every 5 minutes (MFP caches it at the edge for that long, and each
+     * call counts against the key's GET budget). [earnings]: stock symbols whose earnings to add, one
+     * extra call each, so only the first three are asked for. [force] skips the wait.
+     */
+    fun loadCalendar(earnings: Collection<String> = emptyList(), force: Boolean = false) {
+        val key = _apiKey.value ?: run { _calendar.update { it.copy(error = "Add an API key to load the calendar") }; return }
+        val want = earnings.map { it.uppercase() }.filter { Regex("^[A-Z0-9.-]{1,32}$").matches(it) }.distinct().take(3).toSet()
+        val cur = _calendar.value
+        val fresh = cur.loadedAt > 0 && System.currentTimeMillis() - cur.loadedAt < 5 * 60_000 && cur.error == null
+        if (calendarJob?.isActive == true || (fresh && !force && calendarEarnings.containsAll(want))) return
+        _calendar.update { it.copy(loading = true) }
+        calendarJob = scope.launch {
+            runCatching {
+                val base = rest.economicCalendar(key)
+                // A symbol MFP does not list as a stock is turned down; the rest of the calendar still stands.
+                val extra = want.flatMap { sym ->
+                    runCatching { rest.economicCalendar(key, sym).events.filter { it.scope == "earnings_us" } }.getOrDefault(emptyList())
+                }
+                base to (base.events + extra).distinctBy { it.id }.sortedBy { it.time }
+            }.onSuccess { (base, events) ->
+                calendarEarnings = want
+                _calendar.value = CalendarState(events, System.currentTimeMillis(), truncated = base.truncated)
+            }.onFailure { e ->
+                // Keep what was shown; the screen says it is stale.
+                _calendar.update { it.copy(loading = false, error = e.message ?: "Couldn't load the calendar") }
+            }
+        }
+    }
 }

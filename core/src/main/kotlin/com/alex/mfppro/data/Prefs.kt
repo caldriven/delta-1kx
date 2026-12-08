@@ -294,10 +294,58 @@ class Prefs(private val secure: KvStore, private val plain: KvStore) {
         get() = plain.getString("liq_base", null) ?: Liquidity.Base.VWMA.name
         set(v) = plain.edit().putString("liq_base", v).apply()
 
+    /** Bars for the leverage bands' VWMA / rolling VWAP. */
+    var liqLength: Int
+        get() = plain.getInt("liq_length", 20).coerceIn(2, 500)
+        set(v) = plain.edit().putInt("liq_length", v).apply()
+    /** Maintenance margin rate for the liquidation prices: liquidated with this much margin left. */
+    var liqMmr: Float
+        get() = plain.getFloat("liq_mmr", 0.005f)
+        set(v) = plain.edit().putFloat("liq_mmr", v).apply()
+
     fun liqSettings() = Liquidity.Settings(
         tiers = liqTiers.ifEmpty { listOf(25, 50, 100) },
         base = runCatching { Liquidity.Base.valueOf(liqBase) }.getOrDefault(Liquidity.Base.VWMA),
+        length = liqLength,
+        mmr = liqMmr.toDouble(),
     )
+
+    /** Volume profile range: "auto" (today on 1h and under, else the bars on screen), "visible" or "session" (today). */
+    var vpRange: String
+        get() = plain.getString("vp_range", null) ?: "auto"
+        set(v) = plain.edit().putString("vp_range", v).apply()
+    /** Naked POCs (earlier days' POCs price hasn't traded through) with the POC lines. */
+    var nakedPocs: Boolean
+        get() = plain.getBoolean("naked_pocs", true)
+        set(v) = plain.edit().putBoolean("naked_pocs", v).apply()
+    // Which lines the opens toggle draws.
+    var opensDay: Boolean
+        get() = plain.getBoolean("opens_day", true)
+        set(v) = plain.edit().putBoolean("opens_day", v).apply()
+    var opensWeek: Boolean
+        get() = plain.getBoolean("opens_week", true)
+        set(v) = plain.edit().putBoolean("opens_week", v).apply()
+    var opensMonth: Boolean
+        get() = plain.getBoolean("opens_month", true)
+        set(v) = plain.edit().putBoolean("opens_month", v).apply()
+    /** The New York midnight open (on 1h and under). */
+    var opensNyMid: Boolean
+        get() = plain.getBoolean("opens_ny_mid", false)
+        set(v) = plain.edit().putBoolean("opens_ny_mid", v).apply()
+    /** Previous day's high and low (UTC days). */
+    var prevDay: Boolean
+        get() = plain.getBoolean("prev_day", false)
+        set(v) = plain.edit().putBoolean("prev_day", v).apply()
+    /** Opens further than this (%) from the price are drawn faint; 100 = never. */
+    var fadePct: Float
+        get() = plain.getFloat("fade_pct", 100f)
+        set(v) = plain.edit().putFloat("fade_pct", v).apply()
+
+    /** Puts every indicator fine-tuning setting back to its default (not which indicators are on). */
+    fun resetIndicatorTuning() = plain.edit().apply {
+        listOf("liq_tiers", "liq_base", "liq_length", "liq_mmr", "liq_history", "liq_events", "liq_heat", "liq_bands",
+            "vp_range", "naked_pocs", "opens_day", "opens_week", "opens_month", "opens_ny_mid", "prev_day", "fade_pct").forEach(::remove)
+    }.apply()
     var killzones: Boolean
         get() = plain.getBoolean("killzones", true)
         set(v) = plain.edit().putBoolean("killzones", v).apply()
@@ -471,6 +519,13 @@ class Prefs(private val secure: KvStore, private val plain: KvStore) {
     var analysisView: String
         get() = plain.getString("analysis_view", "CORR") ?: "CORR"
         set(v) = plain.edit().putString("analysis_view", v).apply()
+    /** Calendar: lowest impact listed (3 high, 2 medium, 0 all) and "restricted releases only". */
+    var calImpact: Int
+        get() = plain.getInt("cal_impact", 2)
+        set(v) = plain.edit().putInt("cal_impact", v).apply()
+    var calRestricted: Boolean
+        get() = plain.getBoolean("cal_restricted", false)
+        set(v) = plain.edit().putBoolean("cal_restricted", v).apply()
     var pairScan: String
         get() = plain.getString("pair_scan", "T20") ?: "T20"
         set(v) = plain.edit().putString("pair_scan", v).apply()

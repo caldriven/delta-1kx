@@ -147,6 +147,8 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
     private val historyJobs = HashMap<String, Job>()
     private val auditAt = HashMap<String, Long>()
     private val mismatchSince = HashMap<String, Long>()
+    /** Series whose history has landed with bars. Until then the chart holds only the live feed's bars. */
+    private val historyHeld = HashSet<String>()
     private var lastAudit = 0L
 
     private var ws: WebSocket? = null
@@ -530,7 +532,7 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         if (sub.channel == "candles" && sub.interval != null) {
             val key = candleKey(sub.provider, sub.coin, sub.interval)
             historyJobs.remove(key)?.cancel()
-            auditAt.remove(key); mismatchSince.remove(key)
+            auditAt.remove(key); mismatchSince.remove(key); historyHeld.remove(key)
             val bars = candlesBuf.remove(key)
             if (bars != null) {
                 dirtyCandles += key
@@ -880,7 +882,7 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         // and quick, where a fresh 500 bars every time left the chart blank while it loaded.
         val from = if (have != null && last != null && ms != null && have.size >= 100 && System.currentTimeMillis() - last.openTime < 400 * ms) last.openTime - 2 * ms else null
         if (from == null && last != null && ms != null && System.currentTimeMillis() - last.openTime > 2 * ms) {
-            candlesBuf.remove(key); dirtyCandles += key
+            candlesBuf.remove(key); dirtyCandles += key; historyHeld.remove(key)
         }
         historyJobs[key]?.cancel()
         historyJobs[key] = scope.launch {
@@ -888,7 +890,12 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
             for (attempt in 0 until 6) {
                 val list = requestHistory(sub.provider, sub.coin, iv, 500, startTime = from)
                 if (list != null) {
-                    withContext(serial) { if (sub in refs) { if (from != null) mergeTail(key, list) else mergeHistory(key, list) } }
+                    withContext(serial) {
+                        if (sub in refs) {
+                            if (from != null) mergeTail(key, list) else mergeHistory(key, list)
+                            if (list.isNotEmpty()) historyHeld += key
+                        }
+                    }
                     landed = true
                     break
                 }
@@ -898,11 +905,12 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
             }
             withContext(serial) {
                 // The gap could not be filled: bars with a hole in them are worse than none. The audit loads the lot.
-                if (!landed && from != null && sub in refs) { candlesBuf.remove(key); dirtyCandles += key }
+                if (!landed && from != null && sub in refs) { candlesBuf.remove(key); dirtyCandles += key; historyHeld.remove(key) }
                 val now = System.currentTimeMillis()
                 // Still behind after a fresh load: the market is quiet or shut, so look again much later.
                 val l = candlesBuf[key]?.lastEntry()?.value
-                auditAt[key] = maxOf(providerFailedUntil[key] ?: 0L, now + if (ms != null && (l == null || behind(l, ms, now))) 300_000 else 60_000)
+                val quiet = key !in historyHeld || (ms != null && (l == null || behind(l, ms, now)))
+                auditAt[key] = maxOf(providerFailedUntil[key] ?: 0L, now + if (quiet) 300_000 else 60_000)
             }
         }
     }
@@ -951,8 +959,11 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
             val drift = last != null && mark != null && mark > 0 && last.openTime + ms > now && abs(last.c / mark - 1) > 0.005
             if (drift) mismatchSince.getOrPut(key) { now } else mismatchSince.remove(key)
             val stale = last == null || behind(last, ms, now)
-            if (stale || (drift && now - (mismatchSince[key] ?: now) >= 10_000)) {
-                Log.i(TAG, "reloading candles $key: " + if (stale) "behind" else "off the live price")
+            // History failed or came back empty: the live feed keeps the last bar current, so it never
+            // looks behind, and the chart sat on one or two candles until the market was reopened.
+            val missing = key !in historyHeld
+            if (stale || missing || (drift && now - (mismatchSince[key] ?: now) >= 10_000)) {
+                Log.i(TAG, "reloading candles $key: " + if (stale) "behind" else if (missing) "no history yet" else "off the live price")
                 mismatchSince.remove(key)
                 auditAt[key] = now + 60_000
                 loadChartHistory(sub)
