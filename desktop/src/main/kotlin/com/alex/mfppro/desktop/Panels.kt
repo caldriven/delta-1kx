@@ -94,12 +94,14 @@ fun Watchlist(repo: Repo, selectedId: String?, onSelect: (String) -> Unit, modif
         onDispose { subs.forEach { repo.market.release(it) } }
     }
     // 1h and 4h change both come from one hourly-candle fetch per market; Repo asks again every 15 minutes
-    // per market and recomputes from the bars in hand (and the live price) on every other pass.
+    // per market and recomputes from the bars in hand (and the live price) on every other pass. The first few
+    // passes come 4 s apart, so bars restored at start show as soon as prices arrive.
     LaunchedEffect(markets.size) {
         if (markets.isEmpty()) return@LaunchedEffect
         repo.loadOverviewExtras()
         // Not while the window is minimised or the feed is paused: nobody is looking, and it's a hundred-odd requests a round.
-        while (true) { if (repo.visible.value && !repo.market.isPaused) repo.load1h(); delay(60_000) }
+        var n = 0
+        while (true) { if (repo.visible.value && !repo.market.isPaused) repo.load1h(); delay(if (n++ < 8) 4_000 else 60_000) }
     }
     // Re-sort every few seconds, not on every tick, so rows don't jump about under the mouse.
     var tick by remember { mutableStateOf(0) }

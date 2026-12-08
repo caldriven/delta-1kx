@@ -102,7 +102,7 @@ fun OverviewScreen(repo: Repo, analysis: Boolean = false, onOpenMarket: (String)
             kotlinx.coroutines.delay(minOf(60_000L, com.alex.mfppro.data.ServerClock.untilUtcMidnight() + 3_000))
         }
     }
-    // Rolling 1h change from 5m candles: fetched only while this list is open, every 2 min at most.
+    // Rolling 1h change from hourly candles: worked out while this list is open (see load1h below).
     val chg1h by repo.chg1h.collectAsStateWithLifecycle()
 
 
@@ -167,8 +167,15 @@ fun OverviewScreen(repo: Repo, analysis: Boolean = false, onOpenMarket: (String)
     // Freeze the order between refreshes: re-sorting on every 50 ms tick made rows jump while scrolling.
     // A new sort/filter takes effect at once and starts at the top.
     val latest by androidx.compose.runtime.rememberUpdatedState(live)
-    // Rolling 1h change only for the markets this filter lists, every 2 min at most while the list is open.
-    LaunchedEffect(activeCls, q) { while (true) { if (latest.isNotEmpty()) repo.load1h(latest); kotlinx.coroutines.delay(120_000) } }
+    // Rolling 1h/4h/7d change only for the markets this filter lists, every 2 min while the list is open. The first
+    // few passes come 4 s apart: they only work the figures out again (bars restored at start, prices arriving).
+    LaunchedEffect(activeCls, q) {
+        var n = 0
+        while (true) {
+            if (latest.isNotEmpty()) { repo.load1h(latest); n++ }
+            kotlinx.coroutines.delay(if (n < 8) 4_000 else 120_000)
+        }
+    }
     val listKey = listOf(sort, activeCls, q, analysis)
     // Same list as last time: come back to its rows and scroll position instead of the top.
     val returning = remember { ListMemory.key == listKey && ListMemory.order.isNotEmpty() }

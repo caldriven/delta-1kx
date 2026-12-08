@@ -800,6 +800,9 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         rebatchJob = scope.launch(serial) { delay(delayMs); rebatch() }
     }
     private var rebatchDue = 0L
+    // Log throttle for stats values blanked by null patches (see onEvent).
+    private var statsCleared = 0
+    private var statsClearLoggedAt = 0L
 
     /**
      * Bring the marketStats subscriptions in line with [refs]: per provider, batches of up to
@@ -813,6 +816,7 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         val want = refs.keys.filter { it.channel == "marketStats" && it !in rejected }
             .groupBy({ it.provider }, { it.coin }).mapValues { it.value.toSortedSet() }
         val byProvider = statsBatches.entries.groupBy({ it.value.first }, { it.key to it.value.second })
+        var dropped = 0; var sent = 0; var symbols = 0
         for (provider in want.keys + byProvider.keys) {
             val wanted = want[provider].orEmpty()
             val batches = byProvider[provider].orEmpty()
@@ -826,10 +830,12 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
                 statsBatches.remove(id)
                 drainAwaitOk.remove(id); drainAwaitEnd.remove(id)
                 socket.send("""{"op":"unsub","id":$id}""")
+                dropped++
             }
             for (chunk in pending.sorted().chunked(STATS_BATCH)) {
                 val id = nextId++
                 statsBatches[id] = provider to chunk
+                sent++; symbols += chunk.size
                 if (draining != null && drainJob?.isActive == true) drainAwaitOk += id
                 socket.send(buildJsonObject {
                     put("op", "sub"); put("id", id); put("channel", "marketStats")
@@ -840,6 +846,7 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
                 }.toString())
             }
         }
+        if (dropped + sent > 0) Log.i(TAG, "marketStats rebatch: $dropped batches dropped, $sent sent ($symbols symbols), ${statsBatches.size} open")
     }
 
     /** Tell the user once per reason that a subscription was refused (Repo shows it as a message). */
@@ -1109,6 +1116,16 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
                 )
                 statsBuf[key] = s
                 dirty += "stats"
+                // For the log: a value the list was showing that a null patch has just blanked.
+                val gone = listOfNotNull("markPx".takeIf { old.markPx != null && s.markPx == null }, "change24hPct".takeIf { old.change24hPct != null && s.change24hPct == null },
+                    "dayNtlVlm".takeIf { old.dayNtlVlm != null && s.dayNtlVlm == null }, "openInterestUsd".takeIf { old.openInterestUsd != null && s.openInterestUsd == null })
+                if (gone.isNotEmpty()) {
+                    statsCleared += gone.size
+                    if (now - statsClearLoggedAt > 60_000) {
+                        Log.w(TAG, "marketStats: $statsCleared values cleared by null patches since the last line (latest $key: ${gone.joinToString()})")
+                        statsClearLoggedAt = now; statsCleared = 0
+                    }
+                }
                 val oi = s.openInterestUsd
                 if (oi != null && e.containsKey("openInterestUsd")) {
                     val list = oiBuf.getOrPut(key) { ArrayList() }

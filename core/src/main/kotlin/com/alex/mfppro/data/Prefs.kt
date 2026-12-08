@@ -97,6 +97,11 @@ class Prefs(private val secure: KvStore, private val plain: KvStore) {
         get() = plain.getString("day_opens", "")!!
         set(v) = plain.edit().putString("day_opens", v).apply()
 
+    /** The overview's 7-day references, last OI changes and last hourly bars per market, kept across restarts ([OverviewCache]). */
+    var overviewCache: String
+        get() = plain.getString("overview_cache", "")!!
+        set(v) = plain.edit().putString("overview_cache", v).apply()
+
     var overviewSort: String
         get() = plain.getString("overview_sort", "vol:desc")!!
         set(v) = plain.edit().putString("overview_sort", v).apply()
