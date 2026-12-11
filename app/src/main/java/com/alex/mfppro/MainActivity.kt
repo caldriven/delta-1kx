@@ -140,9 +140,16 @@ class MainActivity : ComponentActivity() {
                     snackbarHost = { SnackbarHost(snack) },
                     bottomBar = {
                         if (!mini) androidx.compose.animation.AnimatedContent(focusOn, label = "focus",
+                            // Same length and curve as the header and chart (FLIP_MS), and the height change too,
+                            // so the chart grows into the bar's room in step instead of on a spring of its own.
                             transitionSpec = {
-                                (androidx.compose.animation.slideInVertically { it } + androidx.compose.animation.fadeIn())
-                                    .togetherWith(androidx.compose.animation.slideOutVertically { it } + androidx.compose.animation.fadeOut())
+                                val ms = com.alex.mfppro.ui.FLIP_MS
+                                val ease = androidx.compose.animation.core.FastOutSlowInEasing
+                                (androidx.compose.animation.slideInVertically(androidx.compose.animation.core.tween(ms, easing = ease)) { it } +
+                                    androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(ms * 2 / 3, delayMillis = ms / 3, easing = ease)))
+                                    .togetherWith(androidx.compose.animation.slideOutVertically(androidx.compose.animation.core.tween(ms, easing = ease)) { it } +
+                                        androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(ms / 3, easing = ease)))
+                                    .using(androidx.compose.animation.SizeTransform(clip = false) { _, _ -> androidx.compose.animation.core.tween(ms, easing = ease) })
                             }) { hidden ->
                         if (hidden) Box(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 6.dp), contentAlignment = Alignment.Center) {
                             Row(

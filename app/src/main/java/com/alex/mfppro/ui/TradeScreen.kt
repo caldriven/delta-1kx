@@ -144,6 +144,18 @@ private fun IntervalRow(interval: String, fontSize: androidx.compose.ui.unit.Tex
     }
 }
 
+/**
+ * One length and curve for everything a Chart/Trade flip or the bar tucking away moves: the stats strip,
+ * the account card, the chart and the bottom bar. On their own default springs each finished at its own
+ * time, so the header and the chart jostled. The leaving part fades fast, so the two never overlap.
+ */
+const val FLIP_MS = 300
+private val FlipEase = androidx.compose.animation.core.FastOutSlowInEasing
+fun flipIn() = androidx.compose.animation.expandVertically(androidx.compose.animation.core.tween(FLIP_MS, easing = FlipEase), expandFrom = Alignment.Top) +
+    androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(FLIP_MS * 2 / 3, delayMillis = FLIP_MS / 3, easing = FlipEase))
+fun flipOut() = androidx.compose.animation.shrinkVertically(androidx.compose.animation.core.tween(FLIP_MS, easing = FlipEase), shrinkTowards = Alignment.Top) +
+    androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(FLIP_MS / 3, easing = FlipEase))
+
 @Composable
 /**
  * [compact] = position-management layout: chart at about a third of the screen
@@ -525,10 +537,10 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
             Text(fmtPrice(live), style = num.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold, color = pnlColor(today)))
             Text(" " + fmtPct(today), style = num.copy(fontSize = 11.sp, color = pnlColor(today)))
         }
-        if (!mini && !focus) FavStrip(repo, market.marketId, onPickMarket)
+        androidx.compose.animation.AnimatedVisibility(!mini && !focus, enter = flipIn(), exit = flipOut()) { FavStrip(repo, market.marketId, onPickMarket) }
         var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
         LaunchedEffect(Unit) { while (true) { delay(1000); now = System.currentTimeMillis() } }
-        androidx.compose.animation.AnimatedVisibility(!compact && !focus && !mini) { Row(
+        androidx.compose.animation.AnimatedVisibility(!compact && !focus && !mini, enter = flipIn(), exit = flipOut()) { Row(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 3.dp),
             horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -550,7 +562,7 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
         if (acctPick) AccountPickerSheet(repo) { acctPick = false }
 
         // The account lives on the Trade view; Chart keeps just the asset and its stats on top.
-        androidx.compose.animation.AnimatedVisibility(!focus && compact && !mini) { RiskPanel(repo, Modifier.padding(top = 2.dp), showExposure = true) }
+        androidx.compose.animation.AnimatedVisibility(!focus && compact && !mini, enter = flipIn(), exit = flipOut()) { RiskPanel(repo, Modifier.padding(top = 2.dp), showExposure = true) }
 
         var barOpen by remember { mutableStateOf(repo.prefs.indBarOpen) }
         var crossKey by remember { mutableStateOf(0) }
@@ -621,7 +633,9 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
         val fillDps = remember { androidx.compose.runtime.mutableStateMapOf<Boolean, androidx.compose.ui.unit.Dp>() }
         val fillDp = fillDps[focus]
         val goal = if (wantFill) fillDp ?: chartH else chartH
-        val animH by androidx.compose.animation.core.animateDpAsState(goal, androidx.compose.animation.core.tween(260), label = "chartH")
+        // Same length and curve as the strip and account card folding, so the chart and the header move as one.
+        val animH by androidx.compose.animation.core.animateDpAsState(goal,
+            androidx.compose.animation.core.tween(FLIP_MS, easing = androidx.compose.animation.core.FastOutSlowInEasing), label = "chartH")
         val fillNow = wantFill && (fillDp == null || animH == goal)
         val sized = if (fillNow) Modifier.fillMaxWidth().weight(1f).onSizeChanged { fillDps[focus] = with(density) { it.height.toDp() } }
             else Modifier.fillMaxWidth().height(animH)
