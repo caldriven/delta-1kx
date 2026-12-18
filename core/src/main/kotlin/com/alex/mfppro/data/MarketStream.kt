@@ -59,6 +59,8 @@ private val RATE_LIMITED: JsonElement = kotlinx.serialization.json.JsonPrimitive
 private val TRANSPORT: JsonElement = kotlinx.serialization.json.JsonPrimitive("transport")
 /** Completes a history request the provider itself failed: mark it failed for a while. */
 private val PROVIDER_FAILED: JsonElement = kotlinx.serialization.json.JsonPrimitive("provider_failed")
+/** Completes a history request turned down because too many were in flight (no retryAfterMs): ask again shortly. */
+private val BUSY: JsonElement = kotlinx.serialization.json.JsonPrimitive("busy")
 
 /** Retry-After as seconds or as an HTTP date, in milliseconds from now. */
 private fun streamRetryAfterMs(h: String?): Long? {
@@ -404,16 +406,18 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         val key = "$series|$limit"
         val fresh = scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
-                val list = bulkSlots.withPermit { requestHistory(provider, coin, interval, limit, bulk = true) }
+                val busy = BusyFlag()
+                val list = bulkSlots.withPermit { requestHistory(provider, coin, interval, limit, bulk = true, busy = busy) }
                 val at = System.currentTimeMillis()
                 if (!list.isNullOrEmpty()) {
                     historyMiss.remove(series)
                     // A smaller answer doesn't push out a bigger one that is still good.
                     val old = historyCache[series]
                     if (old == null || old.limit <= limit || !current(old, interval)) historyCache[series] = Cached(at, list, limit)
-                } else if (list != null || (!paused && withContext(serial) { _live.value })) {
+                } else if (list != null || (!busy.set && !paused && withContext(serial) { _live.value })) {
                     // Empty, or failed on a working socket: not asked again for a while. Failing because
-                    // the socket was down or the app paused says nothing about the market, so isn't cached.
+                    // the socket was down, the app paused or too many requests were in flight says nothing
+                    // about the market, so isn't cached.
                     historyMiss[series] = at + HISTORY_MISS_MS
                 }
                 list
@@ -429,11 +433,12 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
      * Waits for the per-minute budget first, and when the server still says "rate limit" waits
      * the time it names and asks again instead of giving up.
      */
-    private suspend fun requestHistory(provider: String, coin: String, interval: String, limit: Int, bulk: Boolean = false, startTime: Long? = null): List<Candle>? {
+    private suspend fun requestHistory(provider: String, coin: String, interval: String, limit: Int, bulk: Boolean = false, startTime: Long? = null, busy: BusyFlag? = null): List<Candle>? {
         if (provider in RETIRED_PROVIDERS) return null
         val series = candleKey(provider, coin, interval)
         var transportFails = 0
         for (round in 0 until 6) {
+            busy?.set = false
             if (System.currentTimeMillis() < (providerFailedUntil[series] ?: 0L)) return null
             // No budget is spent on a socket that is down: wait for it first (and give the token back
             // if it drops between taking one and sending).
@@ -454,8 +459,11 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
                 }
                 // The slot is held until the answer is in: the server runs 4 at a time.
                 if (ok && withTimeoutOrNull(10_000) { d.await(); true } == null) {
-                    // No answer: forget the id, so a late one isn't matched to nothing forever.
-                    withContext(serial) { oneShots.remove(id) }
+                    // No answer: forget the id, so a late one isn't matched to nothing forever, and cancel
+                    // the request, or the server keeps working on it and it holds one of its 4 history slots.
+                    withContext(serial) {
+                        if (oneShots.remove(id) != null) ws?.send("""{"op":"unsub","id":$id}""")
+                    }
                     d.complete(null)
                 }
                 ok
@@ -463,6 +471,12 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
             if (!sent) continue
             val res = d.await()
             if (res === RATE_LIMITED) continue
+            if (res === BUSY) {
+                // Too many in flight on this socket (another request's slot not yet freed): a moment, then again.
+                busy?.set = true
+                delay(1_000L + Random.nextLong(0, 1_000))
+                continue
+            }
             if (res === TRANSPORT) {
                 // Failed on the way (socket dropped, venue connection hiccup): try again, waiting longer each time.
                 delay(minOf(16_000L, 1_000L shl transportFails++) + Random.nextLong(0, 500))
@@ -479,6 +493,15 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
             }.sortedBy { it.openTime }
         }
         return null
+    }
+
+    /** Set when a history request last failed only because too many requests were in flight. */
+    private class BusyFlag { @Volatile var set = false }
+
+    /** An error that says too many requests are in flight (MFP names no code for it, so read code and message). */
+    private fun overConcurrency(err: JsonObject?): Boolean {
+        val words = listOfNotNull(err?.str("code"), err?.str("reason"), err?.str("message")).joinToString(" ").lowercase()
+        return listOf("concurren", "in flight", "in-flight", "inflight", "too many", "too_many", "busy").any { it in words }
     }
 
     /** A history request was turned down: remember the wait the server names, if any. */
@@ -500,6 +523,8 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
             }
             code == "HistoryFetchFailed" && source == "transport" -> { Log.w(TAG, "history transport failure, retrying: $text"); TRANSPORT }
             code == "HistoryFetchFailed" -> { Log.w(TAG, "history provider failure (${err?.str("provider") ?: "?"}/${source ?: "?"}): $text"); PROVIDER_FAILED }
+            // Over the concurrent-request limit (16, of which 4 history): no wait is named, the next free slot will do.
+            overConcurrency(err) -> { Log.w(TAG, "history refused, too many in flight: $text"); BUSY }
             else -> { Log.w(TAG, "request failed: $text"); null }
         }
         f.long("id")?.toInt()?.let { oneShots.remove(it)?.complete(outcome) }
