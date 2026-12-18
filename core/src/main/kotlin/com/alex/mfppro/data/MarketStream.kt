@@ -194,6 +194,8 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
     private val drainAwaitEnd = HashSet<Int>()
     /** X-Developer-Feed-Auth "unverified" upgrades in a row (reconnects back off). */
     private var unverifiedStreak = 0
+    /** too_many_connections refusals in a row: each doubles the wait, up to 15 minutes. */
+    private var tooManyStreak = 0
     /** The socket the server is draining: still read for prices until its replacement has its snapshot. */
     private var draining: WebSocket? = null
     private var drainJob: Job? = null
@@ -207,6 +209,7 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         if (k == key) return@launch
         key = k
         _blocked.value = null
+        tooManyStreak = 0
         if (!paused && refs.isNotEmpty()) { attempt = 0; connect() }
     }
 
@@ -784,10 +787,17 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         // Seconds or an HTTP date.
         val retryAfter = streamRetryAfterMs(upgrade?.header("Retry-After"))
         // 5 sockets per key: another device or window holds them. Wait a while rather than hammer.
+        // MFP: don't reconnect in a loop on it. 1, 2, 4, 8 minutes, then every 15, and say so once.
         val tooMany = closeCode == 4029 || reason == "too_many_connections"
+        if (tooMany) tooManyStreak++ else tooManyStreak = 0
         val base = minOf(30_000L, 500L shl minOf(attempt, 6))
-        val backoff = maxOf(retryAfter ?: 0L, if (tooMany) 60_000L else base) + Random.nextLong(0, 3_000)
-        if (tooMany) Log.w(TAG, "too many market sockets on this key (max 5), retrying in ${backoff / 1000}s")
+        val crowded = minOf(15 * 60_000L, 60_000L shl minOf(tooManyStreak - 1, 4))
+        val backoff = maxOf(retryAfter ?: 0L, if (tooMany) crowded else base) + Random.nextLong(0, 3_000)
+        if (tooMany) {
+            Log.w(TAG, "too many market sockets on this key (max 5), try $tooManyStreak, retrying in ${backoff / 1000}s")
+            if (tooManyStreak == 3 && noticed.add("too_many_connections"))
+                _notices.tryEmit("Market data: this API key already has 5 sockets open (another device or app). Retrying every few minutes; close one or use another key")
+        }
         attempt++
         reconnectJob = scope.launch(serial) { delay(backoff); connect() }
     }
