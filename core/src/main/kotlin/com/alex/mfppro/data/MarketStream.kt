@@ -40,11 +40,11 @@ private const val FLUSH_MS = 100L
 private const val MAX_TRADES = 80
 private const val MAX_CANDLES = 1500
 private const val MAX_OI = 5000
-// candles.history: MFP allows 30 a minute per key. Each device has its own key (a key is never shared
-// between devices), so the whole allowance is this device's: all requests / the share bulk loads may
-// use, the rest kept back for the charts on screen. Were a key shared after all, MFP's retryAfterMs holds it.
-private const val HISTORY_PER_MIN = 27
-private const val HISTORY_BULK_PER_MIN = 21
+// candles.history: MFP allows 30 a minute per API key, shared across all of that key's connections. A key
+// may be used on a second device (or by a bot) too, so this device keeps to about half: all requests / the
+// share bulk loads may use, the rest kept back for the charts on screen. Past that, MFP's retryAfterMs holds it.
+private const val HISTORY_PER_MIN = 14
+private const val HISTORY_BULK_PER_MIN = 10
 /** An empty or failed one-off answer is not asked again for this long. */
 private const val HISTORY_MISS_MS = 15 * 60_000L
 /** A provider that failed a history request (HistoryFetchFailed, not transport) is left alone this long. */
@@ -59,9 +59,11 @@ private val RATE_LIMITED: JsonElement = kotlinx.serialization.json.JsonPrimitive
 private val TRANSPORT: JsonElement = kotlinx.serialization.json.JsonPrimitive("transport")
 /** Completes a history request the provider itself failed: mark it failed for a while. */
 private val PROVIDER_FAILED: JsonElement = kotlinx.serialization.json.JsonPrimitive("provider_failed")
+/** Completes a history request turned down because too many were in flight (no retryAfterMs): ask again shortly. */
+private val BUSY: JsonElement = kotlinx.serialization.json.JsonPrimitive("busy")
 
 /** Retry-After as seconds or as an HTTP date, in milliseconds from now. */
-private fun streamRetryAfterMs(h: String?): Long? {
+internal fun streamRetryAfterMs(h: String?): Long? {
     val v = h?.trim()?.takeIf { it.isNotEmpty() } ?: return null
     v.toLongOrNull()?.let { return it * 1000 }
     return runCatching {
@@ -133,9 +135,10 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
     private val subSentAt = HashMap<Sub, Long>()
     private var connectedAt = 0L
     private var staleLoggedAt = 0L
-    private var staleReconnectAt = 0L
-    /** Resubscribes in a row that brought no data, per feed (see checkStale). */
-    private val quietResubs = HashMap<Sub, Int>()
+    /** The socket was replaced once for this quiet spell; not again until data flows (see checkStale). */
+    private var quietProbed = false
+    /** Feeds resubscribed once for their current quiet spell (see checkStale). */
+    private val quietResubs = HashSet<Sub>()
 
     private val refs = HashMap<Sub, Int>()
     private val activeIds = HashMap<Sub, Int>()
@@ -192,6 +195,8 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
     private val drainAwaitEnd = HashSet<Int>()
     /** X-Developer-Feed-Auth "unverified" upgrades in a row (reconnects back off). */
     private var unverifiedStreak = 0
+    /** too_many_connections refusals in a row: each doubles the wait, up to 15 minutes. */
+    private var tooManyStreak = 0
     /** The socket the server is draining: still read for prices until its replacement has its snapshot. */
     private var draining: WebSocket? = null
     private var drainJob: Job? = null
@@ -205,6 +210,7 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         if (k == key) return@launch
         key = k
         _blocked.value = null
+        tooManyStreak = 0
         if (!paused && refs.isNotEmpty()) { attempt = 0; connect() }
     }
 
@@ -248,38 +254,36 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
     }
 
     /**
-     * Pongs prove the socket is up, not that data still flows. A price feed
-     * (ticks/books) that has gone quiet is re-subscribed; if every feed is quiet
-     * the socket is replaced. Returns true when it reconnected.
+     * Pongs prove the socket is up, not that data still flows. A price feed (ticks/books) quiet for 20 s
+     * is resubscribed once, and when every feed is quiet the socket is replaced once; then nothing more
+     * until data flows again. A quiet feed is mostly a closed market (stocks at night and at the weekend),
+     * which no resubscribe or new socket changes, and MFP's upstreamReadAgeMs says when its own feed is
+     * down. Returns true when it reconnected.
      */
     private fun checkStale(now: Long): Boolean {
         val price = activeIds.keys.filter { it.channel == "ticks" || it.channel == "books" }
         if (price.isEmpty()) return false
-        // A feed that stays quiet after a resubscribe is likely a closed market (stocks at the weekend):
-        // wait twice as long each time, up to 5 minutes, instead of churning it every 20 s.
-        fun quietAfter(s: Sub): Long {
-            if ((feedEventAt[s.feed] ?: 0) > (subSentAt[s] ?: 0)) quietResubs.remove(s)
-            return minOf(300_000L, 20_000L shl minOf(quietResubs[s] ?: 0, 4))
+        // Data since the last subscribe ends that feed's quiet spell.
+        quietResubs.removeAll { (feedEventAt[it.feed] ?: 0) > (subSentAt[it] ?: 0) }
+        val quiet = price.filter { now - maxOf(feedEventAt[it.feed] ?: 0, subSentAt[it] ?: now) > 20_000 }
+        if (quiet.isEmpty()) return false
+        // MFP's own upstream is down: a resubscribe or a new socket gets the same silence, and burns admissions.
+        val up = upstreamAgeMs
+        if (up != null && (up < 0 || up > 30_000)) {
+            if (now - lastAnyEventAt > 30_000 && now - staleLoggedAt > 60_000) { staleLoggedAt = now; Log.w(TAG, "no market data: MFP upstream unavailable (${up}ms)") }
+            return false
         }
-        val quiet = price.filter { now - maxOf(feedEventAt[it.feed] ?: 0, subSentAt[it] ?: now) > quietAfter(it) }
-        // Replacing the whole socket at most every 2 minutes: when only closed markets are open, a new
-        // socket gets the same silence.
-        if (quiet.size == price.size && now - maxOf(lastAnyEventAt, connectedAt) > 30_000 && now - staleReconnectAt > 120_000) {
-            staleReconnectAt = now
-            // MFP's own upstream is down: a new socket would get the same silence, and burn admissions.
-            val up = upstreamAgeMs
-            if (up != null && (up < 0 || up > 30_000)) {
-                if (now - lastAnyEventAt > 30_000 && now - staleLoggedAt > 60_000) { staleLoggedAt = now; Log.w(TAG, "no market data: MFP upstream unavailable (${up}ms)") }
-                return false
-            }
-            Log.w(TAG, "no market data for 30s, reconnecting")
+        if (quiet.size == price.size && now - maxOf(lastAnyEventAt, connectedAt) > 30_000) {
+            if (quietProbed) return false
+            quietProbed = true
+            Log.w(TAG, "no market data for 30s, replacing the socket once")
             _live.value = false
             connect()
             return true
         }
         for (sub in quiet) {
-            quietResubs[sub] = (quietResubs[sub] ?: 0) + 1
-            Log.w(TAG, "feed ${sub.feed} ${sub.channel} quiet, resubscribing")
+            if (!quietResubs.add(sub)) continue
+            Log.w(TAG, "feed ${sub.feed} ${sub.channel} quiet, resubscribing once")
             activeIds.remove(sub)?.let { id -> idToSub.remove(id); ws?.send("""{"op":"unsub","id":$id}""") }
             send(sub)
         }
@@ -306,7 +310,7 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
     private val bulkSlots = Semaphore(3)
 
     // candles.history is also limited to 30 requests a minute per API key (burst 30), counted across
-    // every socket on the key. Stay a little under it (each device has its own key) and keep
+    // every socket on the key. Stay at about half of it (the key may be in use elsewhere) and keep
     // part of the minute back for the charts on screen, which bulk loads may not use.
     private val historySent = ArrayDeque<Long>()
     /** The server named a wait (retryAfterMs): nothing goes out before this. */
@@ -404,16 +408,18 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         val key = "$series|$limit"
         val fresh = scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
-                val list = bulkSlots.withPermit { requestHistory(provider, coin, interval, limit, bulk = true) }
+                val busy = BusyFlag()
+                val list = bulkSlots.withPermit { requestHistory(provider, coin, interval, limit, bulk = true, busy = busy) }
                 val at = System.currentTimeMillis()
                 if (!list.isNullOrEmpty()) {
                     historyMiss.remove(series)
                     // A smaller answer doesn't push out a bigger one that is still good.
                     val old = historyCache[series]
                     if (old == null || old.limit <= limit || !current(old, interval)) historyCache[series] = Cached(at, list, limit)
-                } else if (list != null || (!paused && withContext(serial) { _live.value })) {
+                } else if (list != null || (!busy.set && !paused && withContext(serial) { _live.value })) {
                     // Empty, or failed on a working socket: not asked again for a while. Failing because
-                    // the socket was down or the app paused says nothing about the market, so isn't cached.
+                    // the socket was down, the app paused or too many requests were in flight says nothing
+                    // about the market, so isn't cached.
                     historyMiss[series] = at + HISTORY_MISS_MS
                 }
                 list
@@ -429,11 +435,12 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
      * Waits for the per-minute budget first, and when the server still says "rate limit" waits
      * the time it names and asks again instead of giving up.
      */
-    private suspend fun requestHistory(provider: String, coin: String, interval: String, limit: Int, bulk: Boolean = false, startTime: Long? = null): List<Candle>? {
+    private suspend fun requestHistory(provider: String, coin: String, interval: String, limit: Int, bulk: Boolean = false, startTime: Long? = null, busy: BusyFlag? = null): List<Candle>? {
         if (provider in RETIRED_PROVIDERS) return null
         val series = candleKey(provider, coin, interval)
         var transportFails = 0
         for (round in 0 until 6) {
+            busy?.set = false
             if (System.currentTimeMillis() < (providerFailedUntil[series] ?: 0L)) return null
             // No budget is spent on a socket that is down: wait for it first (and give the token back
             // if it drops between taking one and sending).
@@ -454,8 +461,11 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
                 }
                 // The slot is held until the answer is in: the server runs 4 at a time.
                 if (ok && withTimeoutOrNull(10_000) { d.await(); true } == null) {
-                    // No answer: forget the id, so a late one isn't matched to nothing forever.
-                    withContext(serial) { oneShots.remove(id) }
+                    // No answer: forget the id, so a late one isn't matched to nothing forever, and cancel
+                    // the request, or the server keeps working on it and it holds one of its 4 history slots.
+                    withContext(serial) {
+                        if (oneShots.remove(id) != null) ws?.send("""{"op":"unsub","id":$id}""")
+                    }
                     d.complete(null)
                 }
                 ok
@@ -463,6 +473,12 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
             if (!sent) continue
             val res = d.await()
             if (res === RATE_LIMITED) continue
+            if (res === BUSY) {
+                // Too many in flight on this socket (another request's slot not yet freed): a moment, then again.
+                busy?.set = true
+                delay(1_000L + Random.nextLong(0, 1_000))
+                continue
+            }
             if (res === TRANSPORT) {
                 // Failed on the way (socket dropped, venue connection hiccup): try again, waiting longer each time.
                 delay(minOf(16_000L, 1_000L shl transportFails++) + Random.nextLong(0, 500))
@@ -479,6 +495,15 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
             }.sortedBy { it.openTime }
         }
         return null
+    }
+
+    /** Set when a history request last failed only because too many requests were in flight. */
+    private class BusyFlag { @Volatile var set = false }
+
+    /** An error that says too many requests are in flight (MFP names no code for it, so read code and message). */
+    private fun overConcurrency(err: JsonObject?): Boolean {
+        val words = listOfNotNull(err?.str("code"), err?.str("reason"), err?.str("message")).joinToString(" ").lowercase()
+        return listOf("concurren", "in flight", "in-flight", "inflight", "too many", "too_many", "busy").any { it in words }
     }
 
     /** A history request was turned down: remember the wait the server names, if any. */
@@ -500,6 +525,8 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
             }
             code == "HistoryFetchFailed" && source == "transport" -> { Log.w(TAG, "history transport failure, retrying: $text"); TRANSPORT }
             code == "HistoryFetchFailed" -> { Log.w(TAG, "history provider failure (${err?.str("provider") ?: "?"}/${source ?: "?"}): $text"); PROVIDER_FAILED }
+            // Over the concurrent-request limit (16, of which 4 history): no wait is named, the next free slot will do.
+            overConcurrency(err) -> { Log.w(TAG, "history refused, too many in flight: $text"); BUSY }
             else -> { Log.w(TAG, "request failed: $text"); null }
         }
         f.long("id")?.toInt()?.let { oneShots.remove(it)?.complete(outcome) }
@@ -617,6 +644,8 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         probeAt = 0
         // The old socket's books are a picture of the past: nothing is priced off them while the new one loads.
         if (!keepOld && booksBuf.isNotEmpty()) { booksBuf.clear(); bookMidAt.clear(); dirty += "books" }
+        // Same for the tape: it has a gap now, and the new socket's replay would land among the old trades.
+        if (!keepOld && tradesBuf.isNotEmpty()) { tradesBuf.clear(); dirty += "trades" }
         // IDs and sub mappings belong to one connection. On a drain the old socket still answers the
         // requests it was sent (ids keep counting up, so they never clash with the new socket's).
         activeIds.clear(); idToSub.clear(); rejected.clear(); statsBatches.clear(); rebatchJob?.cancel()
@@ -759,10 +788,17 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         // Seconds or an HTTP date.
         val retryAfter = streamRetryAfterMs(upgrade?.header("Retry-After"))
         // 5 sockets per key: another device or window holds them. Wait a while rather than hammer.
+        // MFP: don't reconnect in a loop on it. 1, 2, 4, 8 minutes, then every 15, and say so once.
         val tooMany = closeCode == 4029 || reason == "too_many_connections"
+        if (tooMany) tooManyStreak++ else tooManyStreak = 0
         val base = minOf(30_000L, 500L shl minOf(attempt, 6))
-        val backoff = maxOf(retryAfter ?: 0L, if (tooMany) 60_000L else base) + Random.nextLong(0, 3_000)
-        if (tooMany) Log.w(TAG, "too many market sockets on this key (max 5), retrying in ${backoff / 1000}s")
+        val crowded = minOf(15 * 60_000L, 60_000L shl minOf(tooManyStreak - 1, 4))
+        val backoff = maxOf(retryAfter ?: 0L, if (tooMany) crowded else base) + Random.nextLong(0, 3_000)
+        if (tooMany) {
+            Log.w(TAG, "too many market sockets on this key (max 5), try $tooManyStreak, retrying in ${backoff / 1000}s")
+            if (tooManyStreak == 3 && noticed.add("too_many_connections"))
+                _notices.tryEmit("Market data: this API key already has 5 sockets open (another device or app). Retrying every few minutes; close one or use another key")
+        }
         attempt++
         reconnectJob = scope.launch(serial) { delay(backoff); connect() }
     }
@@ -1046,7 +1082,7 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         val key = feedKey(provider, coin)
         val now = System.currentTimeMillis()
         lastAnyEventAt = now
-        if (e.str("type") == "tick" || e.str("type") == "book") feedEventAt[key] = now
+        if (e.str("type") == "tick" || e.str("type") == "book") { feedEventAt[key] = now; quietProbed = false }
         when (e.str("type")) {
             "tick" -> if (e.str("kind") == "mark" && e.dbl("price")?.also { venueBuf[key] = it; dirty += "vmarks" } != null &&
                 realtime && System.currentTimeMillis() - (bookMidAt[key] ?: 0) < 3_000) {
@@ -1069,10 +1105,16 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
                 }
             }
             "trade" -> {
+                // Newest first, in trade time: a resubscribe replays recent trades, which may be older than
+                // ones already shown. Ids are unique per provider and symbol (one buffer each).
                 val q = tradesBuf.getOrPut(key) { ArrayDeque() }
                 val id = e.str("tradeId") ?: return
                 if (q.any { it.id == id }) return
-                q.addFirst(Trade(id, e.str("side") == "buy", e.dbl("price") ?: 0.0, e.dbl("size") ?: 0.0, e.long("time") ?: 0))
+                val t = e.long("time") ?: 0
+                // Full and older than everything kept: it was shown and dropped already, or would be dropped at once.
+                if (t > 0 && q.size >= MAX_TRADES && t < q.last().time) return
+                val at = if (t <= 0) 0 else q.indexOfFirst { it.time < t }.let { if (it < 0) q.size else it }
+                q.add(at, Trade(id, e.str("side") == "buy", e.dbl("price") ?: 0.0, e.dbl("size") ?: 0.0, t))
                 while (q.size > MAX_TRADES) q.removeLast()
                 dirty += "trades"
             }
