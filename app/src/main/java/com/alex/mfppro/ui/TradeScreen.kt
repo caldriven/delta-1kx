@@ -1,6 +1,7 @@
 package com.alex.mfppro.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -283,6 +284,7 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
     var showOpens by remember { mutableStateOf(repo.prefs.showOpens) }
     var showPivots by remember { mutableStateOf(repo.prefs.showPivots) }
     var showVp by remember { mutableStateOf(repo.prefs.showVp) }
+    var showVol by remember { mutableStateOf(repo.prefs.showVol) }
     var showPoc by remember { mutableStateOf(repo.prefs.showPoc) }
     var showSess by remember { mutableStateOf(repo.prefs.showSessions) }
     var showKz by remember { mutableStateOf(repo.prefs.killzones) }
@@ -585,6 +587,7 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
                     if (repo.prefs.chipPos) OverlayChip("Position", showPos, Icons.Filled.Layers) { showPosPick = !showPos; repo.prefs.showPosLines = showPosPick }
                     if (repo.prefs.chipOpens) OverlayChip("D/W/M", showOpens, Icons.Filled.HorizontalRule) { showOpens = !showOpens; repo.prefs.showOpens = showOpens }
                     if (repo.prefs.chipPivots) OverlayChip("Pivots", showPivots, Icons.Filled.Reorder) { showPivots = !showPivots; repo.prefs.showPivots = showPivots }
+                    if (repo.prefs.chipVol) OverlayChip("Vol", showVol, Icons.Filled.BarChart) { showVol = !showVol; repo.prefs.showVol = showVol }
                     if (repo.prefs.chipVp) OverlayChip("VP", showVp, Icons.AutoMirrored.Filled.Notes) { showVp = !showVp; repo.prefs.showVp = showVp }
                     if (repo.prefs.chipPoc) OverlayChip("POC", showPoc, Icons.Filled.Adjust) { showPoc = !showPoc; repo.prefs.showPoc = showPoc }
                     if (repo.prefs.chipKz) OverlayChip("KZ", showKz, Icons.Filled.Schedule) { showKz = !showKz; repo.prefs.killzones = showKz }
@@ -649,6 +652,7 @@ fun TradeScreen(repo: Repo, marketId: String?, compact: Boolean, onPickMarket: (
                 Modifier.fillMaxSize().padding(start = 2.dp, top = 2.dp),
                 // The mini window keeps to candles and your own lines.
                 showVp = showVp && !mini,
+                showVol = showVol,
                 showPoc = showPoc && !mini,
                 vpSince = vpSince,
                 sessions = sessOpts.takeIf { !mini },

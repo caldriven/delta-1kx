@@ -202,6 +202,11 @@ class Prefs(private val secure: KvStore, private val plain: KvStore) {
         get() = plain.getBoolean("show_vp", false)
         set(v) = plain.edit().putBoolean("show_vp", v).apply()
 
+    /** Volume bars under the candles (on by default, as they always were). */
+    var showVol: Boolean
+        get() = plain.getBoolean("show_vol", true)
+        set(v) = plain.edit().putBoolean("show_vol", v).apply()
+
     /** Trade screen: show positions from every active account instead of just the trading one. */
     var tradeShowAll: Boolean
         get() = plain.getBoolean("trade_show_all", false)
@@ -418,6 +423,9 @@ class Prefs(private val secure: KvStore, private val plain: KvStore) {
     var chipVp: Boolean
         get() = plain.getBoolean("chip_vp", true)
         set(v) = plain.edit().putBoolean("chip_vp", v).apply()
+    var chipVol: Boolean
+        get() = plain.getBoolean("chip_vol", true)
+        set(v) = plain.edit().putBoolean("chip_vol", v).apply()
     var chipPoc: Boolean
         get() = plain.getBoolean("chip_poc", true)
         set(v) = plain.edit().putBoolean("chip_poc", v).apply()

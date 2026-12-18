@@ -800,6 +800,8 @@ private fun ChartPage(repo: Repo) {
         Toggle("D/W/M opens", "Daily, weekly, monthly open lines", o, DATA) { o = it; p.chipOpens = it }
         var pv by remember { mutableStateOf(p.chipPivots) }
         Toggle("Pivot points", "Classic P, R1–R3, S1–S3 from yesterday (last week on 4h+)", pv, DATA) { pv = it; p.chipPivots = it }
+        var vo by remember { mutableStateOf(p.chipVol) }
+        Toggle("Volume bars", "Volume strip under the candles", vo, DATA) { vo = it; p.chipVol = it; if (!it) p.showVol = true }
         var v by remember { mutableStateOf(p.chipVp) }
         Toggle("Volume profile", "Session VP with value area", v, DATA) { v = it; p.chipVp = it }
         var pc by remember { mutableStateOf(p.chipPoc) }
