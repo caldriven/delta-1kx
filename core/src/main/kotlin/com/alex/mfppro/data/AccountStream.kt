@@ -308,6 +308,8 @@ class AccountStream(
         holdUntil = if (retryAfter != null) System.currentTimeMillis() + backoff else 0L
         attempt++
         _conn.value = Conn.Reconnecting
+        // A restart's reconnect frame may already have one waiting: this replaces it, not adds a second.
+        reconnectJob?.cancel()
         reconnectJob = scope.launch(serial) {
             delay(if (closeCode == 1012) Random.nextLong(0, 1000) else backoff)
             reconnectNow()
@@ -345,7 +347,13 @@ class AccountStream(
             }
             "pong" -> _rtt.value = (frameAt - pingSentAt).coerceAtLeast(0)
             "heartbeat" -> _upstream.value = f["upstream_connected"]?.jsonPrimitive?.booleanOrNull ?: true
-            "reconnect" -> reconnectNow()
+            // MFP restarting (a 1012 close follows): back within a second, at a random point so every
+            // client doesn't return at once.
+            "reconnect" -> {
+                reconnectJob?.cancel()
+                _conn.value = Conn.Reconnecting
+                reconnectJob = scope.launch(serial) { delay(Random.nextLong(0, 1_000)); reconnectNow() }
+            }
             "error" -> {
                 Log.w(TAG, "error frame: $text")
                 lastErrorCode = f.str("code") ?: f.obj("error")?.str("code") ?: lastErrorCode
