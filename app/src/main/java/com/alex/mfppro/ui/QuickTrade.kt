@@ -277,14 +277,9 @@ fun QuickTrade(repo: Repo, market: Market, draft: LimitDraft) {
               }
             }
         }
-        // What the buttons mean: size only; leverage is this asset's (or the open position's).
-        if (!reducing) Text(
-            "Size = × free margin ${fmtUsd(snap?.available ?: available)} · sent at ${lev}x ${if (cross) "cross" else "isolated"}" +
-                (if (held != null) " (position's)" else " (max for this pair)") +
-                // An open position at lower leverage: its margin covers sizes up to that multiple only.
-                if (lev < maxLev) " · above ${lev}x needs more margin" else "",
-            color = C.muted, fontSize = 10.sp,
-        )
+        // Only the case that changes what a button does: an open position at lower leverage, whose margin
+        // covers sizes up to that multiple only. (The standing "Size = × free margin" line said nothing new.)
+        if (!reducing && lev < maxLev) Text("Position at ${lev}x: sizes above ${lev}x need more margin", color = C.muted, fontSize = 10.sp)
         if (locked) Text(repo.prefs.lockMessage(), color = C.down, fontSize = 11.sp)
     }
 
