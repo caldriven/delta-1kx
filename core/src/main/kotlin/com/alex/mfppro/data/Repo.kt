@@ -65,10 +65,18 @@ private const val STALE_AFTER_MS = 60_000L
 private const val HOURLY_BARS = 200
 /** A 7-day reference this old (the bars behind it gone) no longer stands for the last 7 days. */
 private const val WEEK_REF_MAX_AGE_MS = 24 * 3_600_000L
+/** Markets remembered as held, and how many of them get their charts fetched ahead. */
+private const val TRADED_MAX = 20
+private const val PREFETCH_MAX = 8
+
 /** A restored OI change older than this is dropped. */
 private const val OI_MAX_AGE_MS = 2 * 3_600_000L
 
-class Repo(val prefs: Prefs) {
+/**
+ * [storeDir]: where accounts and chart bars are kept between launches (the platform's cache folder);
+ * null keeps everything in memory only.
+ */
+class Repo(val prefs: Prefs, private val storeDir: java.io.File? = null) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val http = OkHttpClient.Builder()
         // Protocol pings only back up the streams' own app pings (3 s market, 10 s account), which find a dead
@@ -82,7 +90,8 @@ class Repo(val prefs: Prefs) {
     val oiHistory = OiHistoryApi(http)
     val oiBars = OiBarsApi(http)
     val account = AccountStream(http, scope, prefs) { k, id, c -> rest.fills(k, id, c) }
-    val market = MarketStream(http, scope)
+        .also { a -> a.restore = { k -> AccountStore.load(storeDir, k) } }
+    val market = MarketStream(http, scope).also { it.dir = storeDir?.let { d -> java.io.File(d, "bars") } }
 
     /** Public trade prints straight from the venues, for the cross-exchange tape. */
     val venueTrades by lazy { VenueTrades(http) }
@@ -130,11 +139,86 @@ class Repo(val prefs: Prefs) {
         loadMarkets()
         _apiKey.value?.let { account.start(it) }
         trackPositionMarks()
+        keepAccounts()
+        prefetchTraded()
         // The daily open changes on the dot, whatever is on screen.
         scope.launch {
             while (isActive) {
                 delay((Opens.untilNextDay() + 300).coerceIn(1_000, 60_000))
                 if (rollDay()) loadOverviewExtras()
+            }
+        }
+    }
+
+    /**
+     * Keeps the accounts on disk (at most every 5 s while they change), so the next launch shows equity,
+     * room and positions before the stream connects. Only the live picture is kept, never the restored one.
+     */
+    private fun keepAccounts() {
+        if (storeDir == null) return
+        scope.launch(Dispatchers.IO) {
+            var saved: Map<String, AccountState>? = null
+            while (isActive) {
+                delay(5_000)
+                val map = account.accounts.value
+                val k = _apiKey.value ?: continue
+                if (map === saved || map.isEmpty() || account.restored.value) continue
+                AccountStore.save(storeDir, k, map)
+                saved = map
+                rememberTraded(map)
+            }
+        }
+    }
+
+    /** Markets with a position, newest first, kept 14 days (at most [TRADED_MAX]). */
+    private fun tradedMarkets(): List<Pair<String, Long>> {
+        val cut = System.currentTimeMillis() - LocalStore.KEEP_MS
+        return prefs.tradedMarkets.lines().mapNotNull { l ->
+            val p = l.split('|'); if (p.size != 3) return@mapNotNull null
+            val t = p[2].toLongOrNull() ?: return@mapNotNull null
+            if (t < cut) null else "${p[0]}|${p[1]}" to t
+        }.sortedByDescending { it.second }
+    }
+
+    private fun rememberTraded(map: Map<String, AccountState>) {
+        val held = map.values.flatMap { it.positions.values }.filter { it.provider.isNotBlank() && it.coin.isNotBlank() }
+            .map { "${it.provider}|${it.coin}" }.toSet()
+        if (held.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val merged = (held.map { it to now } + tradedMarkets()).distinctBy { it.first }.take(TRADED_MAX)
+        val text = merged.joinToString("\n") { "${it.first}|${it.second}" }
+        // Rewritten only when the set changes or a held market's stamp is over an hour old.
+        val old = tradedMarkets().toMap()
+        if (held.any { now - (old[it] ?: 0L) > 3_600_000 } || merged.size != old.size) prefs.tradedMarkets = text
+    }
+
+    @Volatile private var prefetchedAt = 0L
+
+    /**
+     * Once the accounts are live, bring the charts of recently held markets up to date on disk (the chart
+     * interval last used, and 5m for the position sheet), from the history share bulk loads may use. A chart
+     * opened later then shows at once and asks MFP only for the newest bars. Again on return after 30 min.
+     */
+    private fun prefetchTraded() {
+        if (storeDir == null) return
+        scope.launch {
+            while (isActive) {
+                // Live accounts and an open market feed first: the Dashboard comes before charts.
+                account.restored.first { !it }
+                market.live.first { it }
+                // The list fills a few seconds after the accounts go live on a first run: no stamp until it has.
+                val todo = tradedMarkets().take(PREFETCH_MAX)
+                if (_visible.value && todo.isNotEmpty() && System.currentTimeMillis() - prefetchedAt > 30 * 60_000) {
+                    prefetchedAt = System.currentTimeMillis()
+                    delay(3_000)
+                    val ivs = listOf(prefs.lastInterval, "5m").distinct()
+                    for ((m, _) in todo) {
+                        val (provider, coin) = m.split('|').let { it[0] to it[1] }
+                        for (iv in ivs) runCatching { market.prefetch(provider, coin, iv) }
+                            .onFailure { Log.w(TAG, "prefetch $m $iv: ${it.message}") }
+                    }
+                }
+                delay(if (todo.isEmpty()) 10_000 else 60_000)
             }
         }
     }
