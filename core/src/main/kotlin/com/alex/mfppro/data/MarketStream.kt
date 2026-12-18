@@ -644,6 +644,8 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         probeAt = 0
         // The old socket's books are a picture of the past: nothing is priced off them while the new one loads.
         if (!keepOld && booksBuf.isNotEmpty()) { booksBuf.clear(); bookMidAt.clear(); dirty += "books" }
+        // Same for the tape: it has a gap now, and the new socket's replay would land among the old trades.
+        if (!keepOld && tradesBuf.isNotEmpty()) { tradesBuf.clear(); dirty += "trades" }
         // IDs and sub mappings belong to one connection. On a drain the old socket still answers the
         // requests it was sent (ids keep counting up, so they never clash with the new socket's).
         activeIds.clear(); idToSub.clear(); rejected.clear(); statsBatches.clear(); rebatchJob?.cancel()
@@ -1103,10 +1105,16 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
                 }
             }
             "trade" -> {
+                // Newest first, in trade time: a resubscribe replays recent trades, which may be older than
+                // ones already shown. Ids are unique per provider and symbol (one buffer each).
                 val q = tradesBuf.getOrPut(key) { ArrayDeque() }
                 val id = e.str("tradeId") ?: return
                 if (q.any { it.id == id }) return
-                q.addFirst(Trade(id, e.str("side") == "buy", e.dbl("price") ?: 0.0, e.dbl("size") ?: 0.0, e.long("time") ?: 0))
+                val t = e.long("time") ?: 0
+                // Full and older than everything kept: it was shown and dropped already, or would be dropped at once.
+                if (t > 0 && q.size >= MAX_TRADES && t < q.last().time) return
+                val at = if (t <= 0) 0 else q.indexOfFirst { it.time < t }.let { if (it < 0) q.size else it }
+                q.add(at, Trade(id, e.str("side") == "buy", e.dbl("price") ?: 0.0, e.dbl("size") ?: 0.0, t))
                 while (q.size > MAX_TRADES) q.removeLast()
                 dirty += "trades"
             }
