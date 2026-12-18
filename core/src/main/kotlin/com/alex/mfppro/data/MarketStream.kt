@@ -63,7 +63,7 @@ private val PROVIDER_FAILED: JsonElement = kotlinx.serialization.json.JsonPrimit
 private val BUSY: JsonElement = kotlinx.serialization.json.JsonPrimitive("busy")
 
 /** Retry-After as seconds or as an HTTP date, in milliseconds from now. */
-private fun streamRetryAfterMs(h: String?): Long? {
+internal fun streamRetryAfterMs(h: String?): Long? {
     val v = h?.trim()?.takeIf { it.isNotEmpty() } ?: return null
     v.toLongOrNull()?.let { return it * 1000 }
     return runCatching {

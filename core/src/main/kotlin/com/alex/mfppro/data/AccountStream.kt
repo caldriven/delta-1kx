@@ -301,7 +301,8 @@ class AccountStream(
         if (closeCode == 4008) streamId = null // too slow: take a fresh snapshot
         // Dropped mid-snapshot: a resume would never finish it, so start over with a fresh one.
         if (building != null) { building = null; streamId = null }
-        val retryAfter = upgrade?.header("Retry-After")?.toLongOrNull()?.times(1000)
+        // Seconds or an HTTP date.
+        val retryAfter = streamRetryAfterMs(upgrade?.header("Retry-After"))
         val base = minOf(30_000L, 500L shl minOf(attempt, 6))
         // 429/503 name a wait; add jitter so a restart doesn't bring every client back at once.
         val backoff = (retryAfter ?: base) + Random.nextLong(0, 1_000)
