@@ -115,8 +115,8 @@ fun OiAnalysis(repo: Repo) {
     }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        // Market: the busiest crypto markets, the one on the chart first.
-        val order = listOfNotNull(lastChart?.takeIf { it in symbols }) + symbols.filter { it != lastChart }
+        // Market: the one shown first, then the one on the chart, then the busiest crypto markets.
+        val order = (listOfNotNull(symbol, lastChart?.takeIf { it in symbols }) + symbols).distinct()
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             for (s in order) Pick(s, s == symbol) { symbol = s; repo.prefs.oiSymbol = s }
@@ -136,7 +136,7 @@ fun OiAnalysis(repo: Repo) {
             list == null -> Text("Loading ${venueName(venue)} $symbol…", color = C.muted, fontSize = 13.sp, modifier = Modifier.padding(16.dp))
             else -> {
                 val shown = list.takeLast(SHOWN)
-                Summary(shown, venue, tf)
+                Summary(shown, venue, tf, symbol)
                 OiChart(shown, venue, showVol, tf)
                 Legend(venue)
             }
@@ -169,7 +169,7 @@ private fun pct(a: Double?, b: Double?) = if (a != null && b != null && a > 0) (
 
 /** Headline: OI now, its change over the bars shown, the read of the last few bars and, side by side, where the venues part. */
 @Composable
-private fun Summary(rows: List<Row>, venue: OiVenue, tf: OiTf) {
+private fun Summary(rows: List<Row>, venue: OiVenue, tf: OiTf, symbol: String) {
     val last = rows.lastOrNull() ?: return
     // The read over the last ~4 hours' worth of bars (at least 3): one bar alone is mostly noise.
     val n = max(3, (4 * 3_600_000L / tf.ms).toInt()).coerceAtMost(rows.size - 1)
@@ -180,11 +180,12 @@ private fun Summary(rows: List<Row>, venue: OiVenue, tf: OiTf) {
     val first = rows.firstOrNull { it.bar.oi != null }
     Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp).fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(C.panel).padding(10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("$symbol ${venue.label} ${tf.label}  ", color = C.muted, fontSize = 12.sp)
             if (read != null) Text(read.label, color = if (read == OiRegime.FLAT) C.muted else regimeColor(read).copy(alpha = 1f),
                 fontSize = 15.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.weight(1f))
             Column(horizontalAlignment = Alignment.End) {
-                Text("OI $" + fmtCompact(last.bar.oi), style = num.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold))
+                Text((when (venue) { OiVenue.COMPARE -> "Binance OI $"; OiVenue.BOTH -> "Total OI $"; else -> "OI $" }) + fmtCompact(last.bar.oi), style = num.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold))
                 Text(fmtPct(pct(first?.bar?.oi, last.bar.oi)) + " over ${rows.size} bars", style = num.copy(fontSize = 10.sp, color = C.muted))
             }
         }
