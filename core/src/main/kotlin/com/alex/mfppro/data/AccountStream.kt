@@ -186,11 +186,22 @@ class AccountStream(
         reconnectNow()
     }
 
+    /** The accounts as last seen with this key, shown until the first snapshot replaces them (null: none kept). */
+    @Volatile var restore: ((apiKey: String) -> Map<String, AccountState>)? = null
+    private val _restored = MutableStateFlow(false)
+    /**
+     * True while [accounts] still holds the picture kept from the last run: shown at once, but nothing
+     * should act or alert on it until the stream's snapshot has replaced it.
+     */
+    val restored = _restored.asStateFlow()
+
     fun start(apiKey: String) = scope.launch(serial) {
         if (key != apiKey) {
             key = apiKey
             streamId = null; lastSeq = 0; lastTime = 0
-            _accounts.value = emptyMap()
+            val kept = runCatching { restore?.invoke(apiKey) }.getOrNull().orEmpty()
+            _accounts.value = kept
+            _restored.value = kept.isNotEmpty()
             rawAccounts.clear()
         }
         reconnectNow()
@@ -204,6 +215,7 @@ class AccountStream(
         _upstream.value = true
         _conn.value = Conn.Off
         _accounts.value = emptyMap()
+        _restored.value = false
         rawAccounts.clear()
     }
 
@@ -335,6 +347,7 @@ class AccountStream(
             "snapshot" -> applySnapshot(f)
             "snapshot_end" -> {
                 building?.let { _accounts.value = it.toMap(); building = null }
+                _restored.value = false
                 // Fills missed while away: MFP says whether its replay covered them all.
                 val replay = f.obj("replay")
                 val complete = (replay?.get("complete") as? JsonPrimitive)?.booleanOrNull

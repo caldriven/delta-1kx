@@ -183,6 +183,9 @@ class AlertMonitor(private val ctx: Context, private val repo: Repo) {
 
     /** Breach, margin and PnL-step checks, every couple of seconds. */
     private fun checkAccounts() {
+        // The accounts kept from the last run, before the stream's snapshot: old balances against live
+        // prices could read as a breach or a PnL step that never happened.
+        if (repo.account.restored.value) return
         val marks = repo.market.marks.value
         for (s in repo.account.accounts.value.values) {
             val id = s.account.id
@@ -286,6 +289,7 @@ class AlertMonitor(private val ctx: Context, private val repo: Repo) {
     private fun px(v: Double) = com.alex.mfppro.ui.fmtPrice(v)
 
     private fun check() {
+        if (repo.account.restored.value) return
         val marks = repo.market.marks.value
         for (s in repo.account.accounts.value.values) {
             if (s.account.status != "active") continue

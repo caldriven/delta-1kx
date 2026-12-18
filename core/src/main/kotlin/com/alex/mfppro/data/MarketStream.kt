@@ -565,6 +565,7 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
                 dirtyCandles += key
                 // Kept for a while: coming back to this chart shows them at once and loads only what is missing.
                 if (bars.size >= 100) {
+                    saveBars(key, bars.values)
                     parked.remove(key); parked[key] = bars
                     while (parked.size > 16) parked.remove(parked.keys.first())
                 }
@@ -575,10 +576,61 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
     /** Bars of charts that were closed, newest last, for an instant return (see [loadChartHistory]). */
     private val parked = LinkedHashMap<String, TreeMap<Long, Candle>>()
 
+    /** Where chart bars are kept between launches (null: memory only). Set by [Repo] before any chart opens. */
+    @Volatile var dir: java.io.File? = null
+
+    /** Writes a series to disk off the stream thread; the list is a copy, so later bars don't race it. */
+    private fun saveBars(key: String, bars: Collection<Candle>?) {
+        val d = dir ?: return
+        if (bars == null || bars.size < 100) return
+        val copy = bars.toList()
+        scope.launch(Dispatchers.IO) { CandleFile.write(CandleFile.fileOf(d, key), copy) }
+    }
+
+    /**
+     * Kept bars for [key] good enough to draw while the tail loads: 100 or more, the last under 400 bars
+     * behind (the same rule as a parked series). Older ones would draw a wrong chart, so none instead.
+     */
+    private fun barsFromDisk(key: String, ms: Long?): TreeMap<Long, Candle>? {
+        if (ms == null) return null
+        val list = CandleFile.read(CandleFile.fileOf(dir, key))
+        val last = list.lastOrNull() ?: return null
+        if (list.size < 100 || System.currentTimeMillis() - last.openTime >= 400 * ms) return null
+        return TreeMap<Long, Candle>().apply { list.forEach { put(it.openTime, it) } }
+    }
+
+    /**
+     * Bring one series up to date on disk without opening a chart (markets held lately, see Repo): only the
+     * bars since the last one kept, from the bulk share of MFP's history budget. Nothing when a chart has it
+     * open (the chart keeps it current) or when the kept bars are already current.
+     */
+    suspend fun prefetch(provider: String, coin: String, iv: String) {
+        val d = dir ?: return
+        val ms = intervalMs(iv) ?: return
+        if (provider in RETIRED_PROVIDERS) return
+        val key = candleKey(provider, coin, iv)
+        if (withContext(serial) { key in candlesBuf || key in parked }) return
+        val f = CandleFile.fileOf(d, key)
+        val kept = withContext(Dispatchers.IO) { CandleFile.read(f) }
+        val now = System.currentTimeMillis()
+        val last = kept.lastOrNull()
+        if (last != null && now - last.openTime < 2 * ms) return
+        val from = if (last != null && kept.size >= 100 && now - last.openTime < 400 * ms) last.openTime - 2 * ms else null
+        val list = requestHistory(provider, coin, iv, 500, bulk = true, startTime = from) ?: return
+        if (list.isEmpty()) return
+        val map = TreeMap<Long, Candle>()
+        if (from != null) kept.forEach { map[it.openTime] = it }
+        list.forEach { map[it.openTime] = it }
+        while (map.size > MAX_CANDLES) map.pollFirstEntry()
+        withContext(Dispatchers.IO) { CandleFile.write(f, map.values.toList()); LocalStore.prune(d) }
+    }
+
     /** [still] is checked on the stream thread: a pause that lost a race with resume does nothing. */
     fun pause(still: () -> Boolean = { true }) = scope.launch(serial) {
         if (!still()) return@launch
         paused = true
+        // Going to the background: the charts on screen are kept for the next launch.
+        for ((k, b) in candlesBuf) if (k in historyHeld) saveBars(k, b.values)
         reconnectJob?.cancel()
         gen++
         ws?.close(1000, "background"); ws = null
@@ -910,7 +962,8 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         // Bars from before a pause would draw a wrong chart until the history lands: show none instead.
         val ms = intervalMs(iv)
         // Published at once, not on the next 100 ms tick: the chart is on screen waiting for them.
-        if (key !in candlesBuf) parked.remove(key)?.let { candlesBuf[key] = it; dirtyCandles += key; flush() }
+        // A closed chart's bars from this run, else the ones kept on disk from an earlier one.
+        if (key !in candlesBuf) (parked.remove(key) ?: barsFromDisk(key, ms))?.let { candlesBuf[key] = it; dirtyCandles += key; flush() }
         val have = candlesBuf[key]
         val last = have?.lastEntry()?.value
         // Plenty of bars in hand and under 400 behind: keep them on screen and ask only for the bars
@@ -929,7 +982,7 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
                     withContext(serial) {
                         if (sub in refs) {
                             if (from != null) mergeTail(key, list) else mergeHistory(key, list)
-                            if (list.isNotEmpty()) historyHeld += key
+                            if (list.isNotEmpty()) { historyHeld += key; saveBars(key, candlesBuf[key]?.values) }
                         }
                     }
                     landed = true

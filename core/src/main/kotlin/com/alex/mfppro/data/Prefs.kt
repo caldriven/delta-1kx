@@ -24,6 +24,11 @@ class Prefs(private val secure: KvStore, private val plain: KvStore) {
         get() = plain.getStringSet("selected_accounts", emptySet())!!.toSet()
         set(v) = plain.edit().putStringSet("selected_accounts", v).apply()
 
+    /** Markets held on any account lately, "provider|coin|lastSeenMs" per line: their charts are fetched ahead. */
+    var tradedMarkets: String
+        get() = plain.getString("traded_markets", "")!!
+        set(v) = plain.edit().putString("traded_markets", v).apply()
+
     var lastMarketId: String?
         get() = plain.getString("last_market", null)
         set(v) = plain.edit().putString("last_market", v).apply()

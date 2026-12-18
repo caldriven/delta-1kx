@@ -43,7 +43,8 @@ fun androidRepo(ctx: Context): Repo {
         EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
     )
     val plain = ctx.getSharedPreferences("ui", Context.MODE_PRIVATE)
-    val repo = Repo(Prefs(SharedPrefsStore(secure), SharedPrefsStore(plain)))
+    // Accounts and chart bars kept between launches, in the cache folder (Android may clear it when short of space).
+    val repo = Repo(Prefs(SharedPrefsStore(secure), SharedPrefsStore(plain)), java.io.File(ctx.cacheDir, "store"))
     // OI bars kept between refreshes (14 days at most); the cache folder, so Android may clear it when short of space.
     repo.oiBars.dir = java.io.File(ctx.cacheDir, "oi")
 
