@@ -393,7 +393,7 @@ class AccountStream(
                     val a = decode<Account>(merged) ?: return@mutate s
                     rawAccounts[id] = merged
                     s.copy(
-                        account = a.copy(risk = keepFloors(a.risk, s.account.risk)),
+                        account = a.copy(risk = withStreamRisk(keepFloors(a.risk, s.account.risk), ev, f)),
                         lockedOut = locked ?: s.lockedOut,
                     )
                 }
@@ -543,8 +543,8 @@ class AccountStream(
         // A snapshot is the full picture: later account events merge over this.
         rawAccounts[acc.id] = aJson
         target()[acc.id] = AccountState(
-            // Snapshots don't carry the REST floors; keep the last ones we had.
-            account = acc.copy(risk = keepFloors(acc.risk, _accounts.value[acc.id]?.account?.risk)),
+            // Floors and rules come in the snapshot's risk_limits; the last ones we had fill any it leaves out.
+            account = acc.copy(risk = withStreamRisk(keepFloors(acc.risk, _accounts.value[acc.id]?.account?.risk), aJson, f, frame)),
             positions = positions,
             orders = orders,
             lockedOut = listOf(aJson["locked_out"], f["locked_out"], frame["locked_out"])
@@ -613,11 +613,30 @@ class AccountStream(
         publish()
     }
 
-    /** REST risk snapshots carry the floors the stream does not send. */
+    /** REST risk snapshot: the slow cross-check of the stream's floors. One without a risk block wipes nothing. */
     fun mergeRisk(acc: Account) = scope.launch(serial) {
         val map = target()
-        map[acc.id]?.let { map[acc.id] = it.copy(account = it.account.copy(risk = acc.risk)) }
+        map[acc.id]?.let { map[acc.id] = it.copy(account = it.account.copy(risk = acc.risk ?: it.account.risk)) }
         publish()
+    }
+
+    /**
+     * The stream's floors and rules: MFP sends them nested as risk_limits (daily_loss_floor, max_drawdown_floor,
+     * requirements), not under "risk", so a plain decode never saw them. A floor sent as null is a rule the
+     * account doesn't have (Elite with no DLL) and clears it; one left out keeps what [risk] had.
+     */
+    private fun withStreamRisk(risk: AccountRisk?, vararg src: JsonObject?): AccountRisk? {
+        val rl = src.firstNotNullOfOrNull { it?.obj("risk_limits") } ?: return risk
+        val base = risk ?: AccountRisk()
+        fun floor(k: String, old: Double?) = if (rl.containsKey(k)) rl.dbl(k) else old
+        fun num(k: String) = src.firstNotNullOfOrNull { it?.dbl(k) }
+        return base.copy(
+            marginUsed = num("margin_used") ?: base.marginUsed,
+            availableBalance = num("available_balance") ?: base.availableBalance,
+            dailyLossFloor = floor("daily_loss_floor", base.dailyLossFloor),
+            maxDrawdownFloor = floor("max_drawdown_floor", base.maxDrawdownFloor),
+            requirements = rl.obj("requirements")?.let { decode<Requirements>(it) } ?: base.requirements,
+        )
     }
 
     private inline fun <reified T> decode(o: JsonObject): T? =
