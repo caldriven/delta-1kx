@@ -78,6 +78,7 @@ class Repo(val prefs: Prefs) {
     val rest = RestApi(http)
     val trade = TradeApi(http)
     val oiHistory = OiHistoryApi(http)
+    val oiBars = OiBarsApi(http)
     val account = AccountStream(http, scope, prefs) { k, id, c -> rest.fills(k, id, c) }
     val market = MarketStream(http, scope)
 

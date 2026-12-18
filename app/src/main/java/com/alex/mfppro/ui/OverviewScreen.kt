@@ -39,6 +39,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.StackedLineChart
 import androidx.compose.material.icons.filled.Event
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Hub
@@ -228,6 +229,7 @@ fun OverviewScreen(repo: Repo, analysis: Boolean = false, onOpenMarket: (String)
                 "CHARTS" -> MultiChart(repo, onOpenMarket)
                 "SPECIAL" -> SpecialTrades(repo)
                 "CAL" -> CalendarTab(repo, onOpenMarket)
+                "OI" -> OiAnalysis(repo)
                 "SCAN" -> AnalysisScreen(repo, onOpenMarket, scanOnly = true)
                 else -> AnalysisScreen(repo, onOpenMarket)
             }
@@ -256,10 +258,8 @@ fun OverviewScreen(repo: Repo, analysis: Boolean = false, onOpenMarket: (String)
         androidx.compose.runtime.snapshotFlow { listState.isScrollInProgress }
             .collect { if (it && searchFocused) hideKeyboard() }
     }
-    // Back: the keyboard goes first (the system does that), then focus, then search itself; never leaves the screen.
-    androidx.activity.compose.BackHandler(enabled = searching) {
-        if (searchFocused && query.isNotBlank()) hideKeyboard() else closeSearch()
-    }
+    // Back: the keyboard goes first (the system does that), then search itself; never leaves the screen.
+    androidx.activity.compose.BackHandler(enabled = searching) { closeSearch() }
     // Tapping anything that isn't a button or a row (title, gaps, headers' padding) hides the keyboard.
     Column(Modifier.fillMaxSize().background(C.bg).pointerInput(Unit) { detectTapGestures { hideKeyboard() } }) {
         Row(Modifier.fillMaxWidth().padding(14.dp, 6.dp, 10.dp, 0.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -484,6 +484,8 @@ private val ANALYSIS_TABS = listOf(
         "Four markets side by side. Tap a name to swap it."),
     AnalysisTab("CORR", "Correlation", androidx.compose.material.icons.Icons.Filled.Hub, Color(0xFFF59E0B),
         "Which markets move together, how that stacks your risk, and how big to size each."),
+    AnalysisTab("OI", "OI", androidx.compose.material.icons.Icons.Filled.StackedLineChart, Color(0xFFF0B90B),
+        "Open interest under price from Binance or Bybit, each bar coloured by who is opening or closing."),
     AnalysisTab("SCAN", "Scanner", androidx.compose.material.icons.Icons.Filled.Radar, Color(0xFF22C55E),
         "Coins leading BTC, coiled ones about to move, and which to avoid. Then movers and crowded funding or OI."),
     AnalysisTab("SPECIAL", "Pairs", androidx.compose.material.icons.Icons.AutoMirrored.Filled.CompareArrows, Color(0xFFA78BFA),
