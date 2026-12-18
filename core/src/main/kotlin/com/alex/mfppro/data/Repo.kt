@@ -71,7 +71,9 @@ private const val OI_MAX_AGE_MS = 2 * 3_600_000L
 class Repo(val prefs: Prefs) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val http = OkHttpClient.Builder()
-        .pingInterval(5, TimeUnit.SECONDS)
+        // Protocol pings only back up the streams' own app pings (3 s market, 10 s account), which find a dead
+        // socket sooner. A missed pong fails the socket, so every 5 s dropped healthy sockets on a slow mobile link.
+        .pingInterval(20, TimeUnit.SECONDS)
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .build()
