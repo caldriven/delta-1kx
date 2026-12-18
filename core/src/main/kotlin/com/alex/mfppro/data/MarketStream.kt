@@ -135,9 +135,10 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
     private val subSentAt = HashMap<Sub, Long>()
     private var connectedAt = 0L
     private var staleLoggedAt = 0L
-    private var staleReconnectAt = 0L
-    /** Resubscribes in a row that brought no data, per feed (see checkStale). */
-    private val quietResubs = HashMap<Sub, Int>()
+    /** The socket was replaced once for this quiet spell; not again until data flows (see checkStale). */
+    private var quietProbed = false
+    /** Feeds resubscribed once for their current quiet spell (see checkStale). */
+    private val quietResubs = HashSet<Sub>()
 
     private val refs = HashMap<Sub, Int>()
     private val activeIds = HashMap<Sub, Int>()
@@ -253,38 +254,36 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
     }
 
     /**
-     * Pongs prove the socket is up, not that data still flows. A price feed
-     * (ticks/books) that has gone quiet is re-subscribed; if every feed is quiet
-     * the socket is replaced. Returns true when it reconnected.
+     * Pongs prove the socket is up, not that data still flows. A price feed (ticks/books) quiet for 20 s
+     * is resubscribed once, and when every feed is quiet the socket is replaced once; then nothing more
+     * until data flows again. A quiet feed is mostly a closed market (stocks at night and at the weekend),
+     * which no resubscribe or new socket changes, and MFP's upstreamReadAgeMs says when its own feed is
+     * down. Returns true when it reconnected.
      */
     private fun checkStale(now: Long): Boolean {
         val price = activeIds.keys.filter { it.channel == "ticks" || it.channel == "books" }
         if (price.isEmpty()) return false
-        // A feed that stays quiet after a resubscribe is likely a closed market (stocks at the weekend):
-        // wait twice as long each time, up to 5 minutes, instead of churning it every 20 s.
-        fun quietAfter(s: Sub): Long {
-            if ((feedEventAt[s.feed] ?: 0) > (subSentAt[s] ?: 0)) quietResubs.remove(s)
-            return minOf(300_000L, 20_000L shl minOf(quietResubs[s] ?: 0, 4))
+        // Data since the last subscribe ends that feed's quiet spell.
+        quietResubs.removeAll { (feedEventAt[it.feed] ?: 0) > (subSentAt[it] ?: 0) }
+        val quiet = price.filter { now - maxOf(feedEventAt[it.feed] ?: 0, subSentAt[it] ?: now) > 20_000 }
+        if (quiet.isEmpty()) return false
+        // MFP's own upstream is down: a resubscribe or a new socket gets the same silence, and burns admissions.
+        val up = upstreamAgeMs
+        if (up != null && (up < 0 || up > 30_000)) {
+            if (now - lastAnyEventAt > 30_000 && now - staleLoggedAt > 60_000) { staleLoggedAt = now; Log.w(TAG, "no market data: MFP upstream unavailable (${up}ms)") }
+            return false
         }
-        val quiet = price.filter { now - maxOf(feedEventAt[it.feed] ?: 0, subSentAt[it] ?: now) > quietAfter(it) }
-        // Replacing the whole socket at most every 2 minutes: when only closed markets are open, a new
-        // socket gets the same silence.
-        if (quiet.size == price.size && now - maxOf(lastAnyEventAt, connectedAt) > 30_000 && now - staleReconnectAt > 120_000) {
-            staleReconnectAt = now
-            // MFP's own upstream is down: a new socket would get the same silence, and burn admissions.
-            val up = upstreamAgeMs
-            if (up != null && (up < 0 || up > 30_000)) {
-                if (now - lastAnyEventAt > 30_000 && now - staleLoggedAt > 60_000) { staleLoggedAt = now; Log.w(TAG, "no market data: MFP upstream unavailable (${up}ms)") }
-                return false
-            }
-            Log.w(TAG, "no market data for 30s, reconnecting")
+        if (quiet.size == price.size && now - maxOf(lastAnyEventAt, connectedAt) > 30_000) {
+            if (quietProbed) return false
+            quietProbed = true
+            Log.w(TAG, "no market data for 30s, replacing the socket once")
             _live.value = false
             connect()
             return true
         }
         for (sub in quiet) {
-            quietResubs[sub] = (quietResubs[sub] ?: 0) + 1
-            Log.w(TAG, "feed ${sub.feed} ${sub.channel} quiet, resubscribing")
+            if (!quietResubs.add(sub)) continue
+            Log.w(TAG, "feed ${sub.feed} ${sub.channel} quiet, resubscribing once")
             activeIds.remove(sub)?.let { id -> idToSub.remove(id); ws?.send("""{"op":"unsub","id":$id}""") }
             send(sub)
         }
@@ -1081,7 +1080,7 @@ class MarketStream(private val http: OkHttpClient, private val scope: CoroutineS
         val key = feedKey(provider, coin)
         val now = System.currentTimeMillis()
         lastAnyEventAt = now
-        if (e.str("type") == "tick" || e.str("type") == "book") feedEventAt[key] = now
+        if (e.str("type") == "tick" || e.str("type") == "book") { feedEventAt[key] = now; quietProbed = false }
         when (e.str("type")) {
             "tick" -> if (e.str("kind") == "mark" && e.dbl("price")?.also { venueBuf[key] = it; dirty += "vmarks" } != null &&
                 realtime && System.currentTimeMillis() - (bookMidAt[key] ?: 0) < 3_000) {
