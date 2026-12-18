@@ -38,12 +38,42 @@ data class OiBar(val time: Long, val o: Double, val h: Double, val l: Double, va
  */
 class OiBarsApi(private val http: OkHttpClient) {
 
+    /**
+     * Where bars are kept between refreshes and app starts (the platform sets it; null = memory only).
+     * Each refresh then asks the venue only for the bars since the last one kept, plus the last two again
+     * (the forming bar, and the one before whose OI lands just after it closes).
+     */
+    @Volatile var dir: java.io.File? = null
+
     fun pair(symbol: String) = symbol.uppercase().removeSuffix("USDT").removeSuffix("-PERP") + "USDT"
 
-    suspend fun load(venue: OiVenue, symbol: String, tf: OiTf, limit: Int = 200): List<OiBar> = when (venue) {
-        OiVenue.BYBIT -> bybit(pair(symbol), tf, limit)
-        else -> binance(pair(symbol), tf, limit)
+    private val mem = HashMap<String, List<OiBar>>()
+
+    suspend fun load(venue: OiVenue, symbol: String, tf: OiTf, limit: Int = 200): List<OiBar> {
+        val v = if (venue == OiVenue.BYBIT) OiVenue.BYBIT else OiVenue.BINANCE
+        val p = pair(symbol)
+        val key = "${v.name}-$p-${tf.name}"
+        val kept = synchronized(mem) { mem[key] } ?: withContext(Dispatchers.IO) { OiBarFile.read(fileOf(key)) }
+        val now = System.currentTimeMillis()
+        val last = kept.lastOrNull()?.time
+        // Bars missing since the last one kept, plus the last two again; everything when nothing usable is kept.
+        val n = if (last == null) limit else (((now - last) / tf.ms).toInt() + 2).coerceIn(2, limit)
+        val fresh = if (v == OiVenue.BYBIT) bybit(p, tf, n) else binance(p, tf, n)
+        // Merged even after a long gap, so older kept bars (up to 14 days of 5m) survive a refetch.
+        val byTime = java.util.TreeMap<Long, OiBar>()
+        kept.forEach { byTime[it.time] = it }
+        // A refetched bar replaces the kept one, but keeps its OI where the venue has none for it this time.
+        fresh.forEach { b -> byTime[b.time] = if (b.oi == null) b.copy(oi = byTime[b.time]?.oi) else b }
+        val merged = byTime.values.toList()
+        // Up to 14 days, and never fewer than [limit] bars (so 4h and 1d still fill the chart).
+        val keepFrom = now - maxOf(KEEP_MS, limit * tf.ms)
+        val trimmed = merged.filter { it.time >= keepFrom }
+        synchronized(mem) { mem[key] = trimmed }
+        withContext(Dispatchers.IO) { dir?.let { d -> OiBarFile.write(fileOf(key)!!, trimmed); OiBarFile.prune(d, KEEP_MS) } }
+        return trimmed.takeLast(limit)
     }
+
+    private fun fileOf(key: String) = dir?.let { java.io.File(it, "$key.bin") }
 
     private suspend fun binance(pair: String, tf: OiTf, limit: Int): List<OiBar> = coroutineScope {
         val kl = async { get("https://fapi.binance.com/fapi/v1/klines?symbol=$pair&interval=${tf.binance}&limit=$limit") as JsonArray }
@@ -81,6 +111,52 @@ class OiBarsApi(private val http: OkHttpClient) {
             if (!r.isSuccessful) throw ApiException(r.code, "http_${r.code}", "HTTP ${r.code}")
             restJson.parseToJsonElement(r.body?.string().orEmpty())
         }
+    }
+}
+
+private const val KEEP_MS = 14 * 86_400_000L
+
+/**
+ * Bars on disk, 56 bytes each: time, open, high, low, close, volume, OI (NaN where none). About 230 KB for
+ * 14 days of 5-minute bars, the largest file there is. A file not opened for 14 days is deleted.
+ */
+internal object OiBarFile {
+    private const val VERSION = 1
+
+    fun read(f: java.io.File?): List<OiBar> {
+        if (f == null || !f.exists()) return emptyList()
+        return runCatching {
+            java.io.DataInputStream(f.inputStream().buffered()).use { s ->
+                if (s.readInt() != VERSION) return emptyList()
+                List(s.readInt()) {
+                    val t = s.readLong()
+                    val o = s.readDouble(); val h = s.readDouble(); val l = s.readDouble(); val c = s.readDouble(); val v = s.readDouble()
+                    val oi = s.readDouble()
+                    OiBar(t, o, h, l, c, v, oi.takeUnless { it.isNaN() })
+                }
+            }
+        }.getOrElse { f.delete(); emptyList() }
+    }
+
+    /** Written to a side file and moved over, so a crash mid-write never leaves half a file. */
+    fun write(f: java.io.File, bars: List<OiBar>) {
+        runCatching {
+            f.parentFile?.mkdirs()
+            val tmp = java.io.File(f.parentFile, f.name + ".tmp")
+            java.io.DataOutputStream(tmp.outputStream().buffered()).use { s ->
+                s.writeInt(VERSION); s.writeInt(bars.size)
+                for (b in bars) {
+                    s.writeLong(b.time); s.writeDouble(b.o); s.writeDouble(b.h); s.writeDouble(b.l); s.writeDouble(b.c); s.writeDouble(b.volUsd)
+                    s.writeDouble(b.oi ?: Double.NaN)
+                }
+            }
+            if (!tmp.renameTo(f)) { f.delete(); tmp.renameTo(f) }
+        }
+    }
+
+    fun prune(dir: java.io.File, olderThanMs: Long) {
+        val cut = System.currentTimeMillis() - olderThanMs
+        dir.listFiles()?.forEach { if (it.lastModified() < cut) it.delete() }
     }
 }
 
