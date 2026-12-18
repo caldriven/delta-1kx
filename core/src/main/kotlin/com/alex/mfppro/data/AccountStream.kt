@@ -84,6 +84,12 @@ class AccountStream(
     private val lastFillIds: MutableMap<String, String> = HashMap(prefs?.lastFillIds ?: emptyMap())
     private val snapLatest = HashMap<String, String>()
     private val catchingUp = HashSet<String>()
+    /**
+     * Fills replayed before snapshot_end, newest per account: held back from [lastFillIds] until the
+     * snapshot's latest_fill has been checked, or the check would see the replay's last fill as already
+     * processed and never read back older ones the ~100 s replay missed. Null outside a fresh snapshot.
+     */
+    private var heldFills: HashMap<String, String>? = null
     /** This connection asked to resume with since=, so MFP replays what was missed (and says if it could). */
     private var connHadSince = false
     /** Code of an error frame on this connection, shown if the server then closes it. */
@@ -241,6 +247,7 @@ class AccountStream(
         val url = streamId?.let { "$base?resume=$it&last_seq=$lastSeq&since=$lastTime" } ?: base
         connHadSince = streamId != null
         snapLatest.clear()
+        heldFills = null
         lastErrorCode = null
         _conn.value = if (_accounts.value.isEmpty()) Conn.Connecting else Conn.Reconnecting
         lastFrameAt = System.currentTimeMillis()
@@ -294,13 +301,16 @@ class AccountStream(
         if (closeCode == 4008) streamId = null // too slow: take a fresh snapshot
         // Dropped mid-snapshot: a resume would never finish it, so start over with a fresh one.
         if (building != null) { building = null; streamId = null }
-        val retryAfter = upgrade?.header("Retry-After")?.toLongOrNull()?.times(1000)
+        // Seconds or an HTTP date.
+        val retryAfter = streamRetryAfterMs(upgrade?.header("Retry-After"))
         val base = minOf(30_000L, 500L shl minOf(attempt, 6))
         // 429/503 name a wait; add jitter so a restart doesn't bring every client back at once.
         val backoff = (retryAfter ?: base) + Random.nextLong(0, 1_000)
         holdUntil = if (retryAfter != null) System.currentTimeMillis() + backoff else 0L
         attempt++
         _conn.value = Conn.Reconnecting
+        // A restart's reconnect frame may already have one waiting: this replaces it, not adds a second.
+        reconnectJob?.cancel()
         reconnectJob = scope.launch(serial) {
             delay(if (closeCode == 1012) Random.nextLong(0, 1000) else backoff)
             reconnectNow()
@@ -318,6 +328,7 @@ class AccountStream(
                 streamId = f.str("stream_id") ?: streamId
                 attempt = 0
                 if (!resumed) building = mutableMapOf()
+                heldFills = if (resumed) null else HashMap()
                 _upstream.value = true
                 _conn.value = Conn.Live
             }
@@ -329,12 +340,21 @@ class AccountStream(
                 val complete = (replay?.get("complete") as? JsonPrimitive)?.booleanOrNull
                 val incomplete = (f.arr("incomplete_accounts") + (replay?.arr("incomplete_accounts") ?: emptyList()))
                     .mapNotNull { (it as? JsonPrimitive)?.contentOrNull ?: (it as? JsonObject)?.str("account_id") }.toSet()
+                val held = heldFills; heldFills = null
                 for ((acc, latest) in snapLatest) checkLatest(acc, latest, !connHadSince || complete != true || acc in incomplete)
                 snapLatest.clear()
+                // Replayed fills move the marker only now; an account being caught up moves it when that ends.
+                held?.forEach { (acc, id) -> if (acc !in catchingUp) rememberFill(acc, id) }
             }
             "pong" -> _rtt.value = (frameAt - pingSentAt).coerceAtLeast(0)
             "heartbeat" -> _upstream.value = f["upstream_connected"]?.jsonPrimitive?.booleanOrNull ?: true
-            "reconnect" -> reconnectNow()
+            // MFP restarting (a 1012 close follows): back within a second, at a random point so every
+            // client doesn't return at once.
+            "reconnect" -> {
+                reconnectJob?.cancel()
+                _conn.value = Conn.Reconnecting
+                reconnectJob = scope.launch(serial) { delay(Random.nextLong(0, 1_000)); reconnectNow() }
+            }
             "error" -> {
                 Log.w(TAG, "error frame: $text")
                 lastErrorCode = f.str("code") ?: f.obj("error")?.str("code") ?: lastErrorCode
@@ -406,7 +426,10 @@ class AccountStream(
                     _fills.tryEmit(if (f.flag("replay") || raw.flag("replay")) JsonObject(shaped + ("_replay" to JsonPrimitive(true))) else shaped)
                 }
                 val acc = raw.str("account_id") ?: f.str("account_id")
-                if (id != null && acc != null) rememberFill(acc, id)
+                if (id != null && acc != null) {
+                    val held = heldFills
+                    if (held != null) held[acc] = id else rememberFill(acc, id)
+                }
             }
         }
     }
