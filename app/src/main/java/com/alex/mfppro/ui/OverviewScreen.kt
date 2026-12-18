@@ -20,7 +20,12 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -34,6 +39,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.StackedLineChart
 import androidx.compose.material.icons.filled.Event
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Hub
@@ -223,27 +229,60 @@ fun OverviewScreen(repo: Repo, analysis: Boolean = false, onOpenMarket: (String)
                 "CHARTS" -> MultiChart(repo, onOpenMarket)
                 "SPECIAL" -> SpecialTrades(repo)
                 "CAL" -> CalendarTab(repo, onOpenMarket)
+                "OI" -> OiAnalysis(repo)
                 "SCAN" -> AnalysisScreen(repo, onOpenMarket, scanOnly = true)
                 else -> AnalysisScreen(repo, onOpenMarket)
             }
         }
         return
     }
-    Column(Modifier.fillMaxSize().background(C.bg)) {
-        var searching by remember { mutableStateOf(query.isNotEmpty()) }
+    // Search: hiding the keyboard keeps the results; closing search clears them.
+    var searching by remember { mutableStateOf(query.isNotEmpty()) }
+    var searchFocused by remember { mutableStateOf(false) }
+    // Bumped when search opens or is cleared, to put the cursor (and keyboard) back in the field.
+    var focusTick by remember { mutableStateOf(0) }
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    val searchFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+    val hideKeyboard: () -> Unit = { focusManager.clearFocus(); keyboard?.hide() }
+    val closeSearch = { hideKeyboard(); searching = false; query = "" }
+    LaunchedEffect(focusTick) {
+        if (focusTick == 0) return@LaunchedEffect
+        // Wait a frame so the field is laid out before asking for focus.
+        androidx.compose.runtime.withFrameNanos { }
+        runCatching { searchFocus.requestFocus() }
+        keyboard?.show()
+    }
+    // Scrolling the list puts the keyboard away.
+    LaunchedEffect(listState) {
+        androidx.compose.runtime.snapshotFlow { listState.isScrollInProgress }
+            .collect { if (it && searchFocused) hideKeyboard() }
+    }
+    // Back: the keyboard goes first (the system does that), then search itself; never leaves the screen.
+    androidx.activity.compose.BackHandler(enabled = searching) { closeSearch() }
+    // Tapping anything that isn't a button or a row (title, gaps, headers' padding) hides the keyboard.
+    Column(Modifier.fillMaxSize().background(C.bg).pointerInput(Unit) { detectTapGestures { hideKeyboard() } }) {
         Row(Modifier.fillMaxWidth().padding(14.dp, 6.dp, 10.dp, 0.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Markets", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = C.text)
             Spacer(Modifier.width(6.dp))
             Text("${rows.size}", style = num.copy(fontSize = 12.sp, color = C.muted))
             Spacer(Modifier.weight(1f))
             androidx.compose.material3.Icon(
-                if (searching) Icons.Filled.Close else Icons.Filled.Search, "Search",
+                if (searching) Icons.Filled.Close else Icons.Filled.Search, if (searching) "Close search" else "Search",
                 tint = if (searching) C.accent else C.muted,
-                modifier = Modifier.clip(CircleShape).clickable { searching = !searching; if (!searching) query = "" }.padding(6.dp).size(20.dp),
+                modifier = Modifier.clip(CircleShape).clickable {
+                    if (searching) closeSearch() else { searching = true; focusTick++ }
+                }.padding(6.dp).size(20.dp),
             )
         }
         androidx.compose.animation.AnimatedVisibility(searching) {
-            AppInput("", query, { query = it }, Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 2.dp), placeholder = "Search ticker")
+            SearchField(
+                query, { query = it },
+                onClear = { query = ""; focusTick++ },
+                onDone = hideKeyboard,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 2.dp)
+                    .focusRequester(searchFocus).onFocusChanged { searchFocused = it.isFocused },
+            )
         }
         // Watchlists, then asset classes, as underlined text tabs; "Lists" at the end edits them.
         LazyRow(contentPadding = PaddingValues(horizontal = 8.dp), modifier = Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -311,7 +350,7 @@ fun OverviewScreen(repo: Repo, analysis: Boolean = false, onOpenMarket: (String)
                 val x = extras[m.marketId]
                 val chg = dayChg(m)
                 Row(
-                    Modifier.fillMaxWidth().combinedClickable(onLongClick = { adding = m }) { onOpenMarket(m.marketId) }.padding(horizontal = 14.dp, vertical = 8.dp),
+                    Modifier.fillMaxWidth().combinedClickable(onLongClick = { hideKeyboard(); adding = m }) { hideKeyboard(); onOpenMarket(m.marketId) }.padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     FavStar(repo, m.marketId, 16.dp)
@@ -343,6 +382,37 @@ fun OverviewScreen(repo: Repo, analysis: Boolean = false, onOpenMarket: (String)
                 }
             }
         }
+    }
+}
+
+/** The ticker search box: Search key on the keyboard, and an × inside that empties it (shown only with text). */
+@Composable
+private fun SearchField(value: String, onChange: (String) -> Unit, onClear: () -> Unit, onDone: () -> Unit, modifier: Modifier) {
+    Row(
+        modifier.padding(top = 6.dp).height(44.dp).clip(RoundedCornerShape(10.dp)).background(C.bg)
+            .border(1.dp, C.line, RoundedCornerShape(10.dp)).padding(start = 12.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Filled.Search, null, tint = C.muted, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(8.dp))
+        Box(Modifier.weight(1f)) {
+            if (value.isEmpty()) Text("Search ticker", color = C.muted.copy(alpha = 0.6f), fontSize = 14.sp)
+            androidx.compose.foundation.text.BasicTextField(
+                value, onChange, singleLine = true,
+                textStyle = androidx.compose.ui.text.TextStyle(fontFamily = Inter, fontSize = 14.sp, color = C.text),
+                cursorBrush = androidx.compose.ui.graphics.SolidColor(C.accent),
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                    capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.Characters,
+                    imeAction = androidx.compose.ui.text.input.ImeAction.Search,
+                ),
+                keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = { onDone() }, onDone = { onDone() }),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (value.isNotEmpty()) Icon(
+            Icons.Filled.Close, "Clear search", tint = C.muted,
+            modifier = Modifier.clip(CircleShape).clickable(onClick = onClear).padding(8.dp).size(18.dp),
+        )
     }
 }
 
@@ -414,6 +484,8 @@ private val ANALYSIS_TABS = listOf(
         "Four markets side by side. Tap a name to swap it."),
     AnalysisTab("CORR", "Correlation", androidx.compose.material.icons.Icons.Filled.Hub, Color(0xFFF59E0B),
         "Which markets move together, how that stacks your risk, and how big to size each."),
+    AnalysisTab("OI", "OI", androidx.compose.material.icons.Icons.Filled.StackedLineChart, Color(0xFFF0B90B),
+        "Open interest under price from Binance or Bybit, each bar coloured by who is opening or closing."),
     AnalysisTab("SCAN", "Scanner", androidx.compose.material.icons.Icons.Filled.Radar, Color(0xFF22C55E),
         "Coins leading BTC, coiled ones about to move, and which to avoid. Then movers and crowded funding or OI."),
     AnalysisTab("SPECIAL", "Pairs", androidx.compose.material.icons.Icons.AutoMirrored.Filled.CompareArrows, Color(0xFFA78BFA),

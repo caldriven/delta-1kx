@@ -137,6 +137,8 @@ fun CandleChart(
     liq: LiqOverlay? = null,
     /** Earlier days' untested POCs: (session start, price). */
     npocs: List<Pair<Long, Double>> = emptyList(),
+    /** Volume bars in a strip under the candles; off gives the candles that room. */
+    showVol: Boolean = true,
     overlay: @Composable BoxScope.() -> Unit = {},
 ) {
     val axisDp = if (compactAxis) 40.dp else 56.dp
@@ -298,9 +300,9 @@ fun CandleChart(
             canvasSize[0] = size.width - axisW; canvasSize[1] = size.height
             // Bottom strip for the time axis.
             val timeH = 14.dp.toPx()
-            val volH = (size.height - timeH) * 0.12f
+            val volH = if (showVol) (size.height - timeH) * 0.12f else 0f
             val chartW = size.width - axisW
-            val chartH = size.height - timeH - volH - 12.dp.toPx()
+            val chartH = size.height - timeH - volH - (if (showVol) 12 else 6).dp.toPx()
             // No candles yet (new market), or a canvas too small to plot in (split screen, a collapse
             // animation): drop the old tap targets and draw nothing rather than divide by a negative height.
             if (candles.isEmpty() || chartH <= 1f || chartW <= 1f) { hits.clear(); return@Canvas }
@@ -420,13 +422,15 @@ fun CandleChart(
             val maxVol = slice.maxOf { it.v }.coerceAtLeast(1e-12)
             val volBottom = size.height - timeH
             val volTop = volBottom - volH
-            slice.forEachIndexed { i, c ->
-                val x = chartW - (slice.size - i + gap) * barW + barW / 2
-                val bw = max(1f, barW * 0.7f)
-                val vh = (c.v / maxVol * volH * 0.9).toFloat()
-                drawRect((if (c.c >= c.o) C.up else C.down).copy(alpha = 0.3f), Offset(x - bw / 2, volBottom - vh), Size(bw, vh))
+            if (showVol) {
+                slice.forEachIndexed { i, c ->
+                    val x = chartW - (slice.size - i + gap) * barW + barW / 2
+                    val bw = max(1f, barW * 0.7f)
+                    val vh = (c.v / maxVol * volH * 0.9).toFloat()
+                    drawRect((if (c.c >= c.o) C.up else C.down).copy(alpha = 0.3f), Offset(x - bw / 2, volBottom - vh), Size(bw, vh))
+                }
+                drawLine(C.line.copy(alpha = 0.6f), Offset(0f, volTop), Offset(chartW, volTop), 1f)
             }
-            drawLine(C.line.copy(alpha = 0.6f), Offset(0f, volTop), Offset(chartW, volTop), 1f)
             // Time axis: a label about every 70 dp, on whole multiples so labels don't jump while panning.
             drawLine(C.line.copy(alpha = 0.6f), Offset(0f, volBottom), Offset(size.width, volBottom), 1f)
             if (slice.size >= 2) {

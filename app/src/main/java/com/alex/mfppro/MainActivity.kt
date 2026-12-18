@@ -215,9 +215,9 @@ class MainActivity : ComponentActivity() {
                                 analysis = !analysis; repo.prefs.marketsAnalysis = analysis
                             } else if (it == 1 && tab == 1) {
                                 haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
-                                // On the big chart the middle button drops the bar for the full screen; the pill
-                                // it leaves brings up Trade. On Trade it goes back to the big chart.
-                                if (compact) compact = false else focus = true
+                                // The middle button flips straight between Chart and Trade. Full screen is only
+                                // a swipe down on the bar, never a step in this flip.
+                                compact = !compact
                             } else go(it)
                         }
                         }

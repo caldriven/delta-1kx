@@ -202,6 +202,11 @@ class Prefs(private val secure: KvStore, private val plain: KvStore) {
         get() = plain.getBoolean("show_vp", false)
         set(v) = plain.edit().putBoolean("show_vp", v).apply()
 
+    /** Volume bars under the candles (on by default, as they always were). */
+    var showVol: Boolean
+        get() = plain.getBoolean("show_vol", true)
+        set(v) = plain.edit().putBoolean("show_vol", v).apply()
+
     /** Trade screen: show positions from every active account instead of just the trading one. */
     var tradeShowAll: Boolean
         get() = plain.getBoolean("trade_show_all", false)
@@ -418,6 +423,9 @@ class Prefs(private val secure: KvStore, private val plain: KvStore) {
     var chipVp: Boolean
         get() = plain.getBoolean("chip_vp", true)
         set(v) = plain.edit().putBoolean("chip_vp", v).apply()
+    var chipVol: Boolean
+        get() = plain.getBoolean("chip_vol", true)
+        set(v) = plain.edit().putBoolean("chip_vol", v).apply()
     var chipPoc: Boolean
         get() = plain.getBoolean("chip_poc", true)
         set(v) = plain.edit().putBoolean("chip_poc", v).apply()
@@ -550,6 +558,20 @@ class Prefs(private val secure: KvStore, private val plain: KvStore) {
     var analysisView: String
         get() = plain.getString("analysis_view", "CORR") ?: "CORR"
         set(v) = plain.edit().putString("analysis_view", v).apply()
+
+    /** The OI tab's market (symbol), venue and bar length. Binance on its own unless picked otherwise. */
+    var oiSymbol: String?
+        get() = plain.getString("oi_symbol", null)
+        set(v) = plain.edit().putString("oi_symbol", v).apply()
+    var oiVenue: String
+        get() = plain.getString("oi_venue", "BINANCE") ?: "BINANCE"
+        set(v) = plain.edit().putString("oi_venue", v).apply()
+    var oiTf: String
+        get() = plain.getString("oi_tf", "H1") ?: "H1"
+        set(v) = plain.edit().putString("oi_tf", v).apply()
+    var oiShowVol: Boolean
+        get() = plain.getBoolean("oi_show_vol", true)
+        set(v) = plain.edit().putBoolean("oi_show_vol", v).apply()
     /** Calendar: lowest impact listed (3 high, 2 medium, 0 all) and "restricted releases only". */
     var calImpact: Int
         get() = plain.getInt("cal_impact", 2)

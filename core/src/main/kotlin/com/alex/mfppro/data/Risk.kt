@@ -32,6 +32,11 @@ data class RiskView(
     val floorsSame get() = dailyFloor != null && ddFloor != null && kotlin.math.abs(dailyFloor - ddFloor) <= maxOf(1.0, equity * 0.0005)
     /** Short name of the floor a loss hits first: LL when both are one, else DLL (daily) or MLL (max loss). */
     val bindingLabel get() = when { floorsSame -> "LL"; bindingIsDaily -> "DLL"; ddFloor != null -> "MLL"; else -> "LL" }
+    /**
+     * The account has a daily loss limit. Once its max-loss floor is known, no daily floor means no daily rule
+     * (Elite "No DLL"), whatever the rule percentages say; before that, the percentages decide.
+     */
+    val hasDaily get() = dailyFloor != null || (ddFloor == null && (dailyAllowance ?: 0.0) > 0)
     val startOfDayEquity get() = if (dailyFloor != null && dailyAllowance != null) dailyFloor + dailyAllowance else null
     val todayPnl get() = startOfDayEquity?.let { equity - it }
     val toTarget get() = target?.let { (it - equity).coerceAtLeast(0.0) }

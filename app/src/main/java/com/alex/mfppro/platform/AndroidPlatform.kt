@@ -44,6 +44,8 @@ fun androidRepo(ctx: Context): Repo {
     )
     val plain = ctx.getSharedPreferences("ui", Context.MODE_PRIVATE)
     val repo = Repo(Prefs(SharedPrefsStore(secure), SharedPrefsStore(plain)))
+    // OI bars kept between refreshes (14 days at most); the cache folder, so Android may clear it when short of space.
+    repo.oiBars.dir = java.io.File(ctx.cacheDir, "oi")
 
     ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
         override fun onStart(owner: LifecycleOwner) = repo.setVisible(true)

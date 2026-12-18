@@ -426,7 +426,7 @@ private fun AccountHero(repo: Repo, acc: AccountState, marks: Map<String, Double
         if (r.floorsSame) RuleLine("Loss limit left (LL)", r.room, if (r.bindingIsDaily) r.dailyAllowance else r.ddAllowance, floor = r.nearestFloor)
         else {
             if ((r.ddAllowance ?: 0.0) > 0) RuleLine("Max DD left", r.ddRoom, r.ddAllowance, floor = r.ddFloor)
-            if ((r.dailyAllowance ?: 0.0) > 0) RuleLine("Daily loss left", r.dailyRoom, r.dailyAllowance, floor = r.dailyFloor)
+            if (r.hasDaily && (r.dailyAllowance ?: 0.0) > 0) RuleLine("Daily loss left", r.dailyRoom, r.dailyAllowance, floor = r.dailyFloor)
         }
         val goal = r.target?.let { it - start }?.takeIf { it > 0 }
         if (goal != null) RuleLine("To target", r.toTarget, goal, target = true)
